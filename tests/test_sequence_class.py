@@ -1,5 +1,5 @@
 import pytest
-from pyfaidx import Sequence, complement
+from kaiindex import Sequence, complement
 
 seq = Sequence(name='KF435150.1', seq='TTGAAGATTTTGCATGCAGCAGGTGCGCAAGGTGAAATGTTCACTGTTAAA',
                     start=100, end=150)

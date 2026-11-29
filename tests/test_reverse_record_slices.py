@@ -1,6 +1,6 @@
 import pytest
 
-from pyfaidx import Fasta
+from kaiindex import Fasta
 
 
 @pytest.mark.parametrize('as_raw', [False, True])

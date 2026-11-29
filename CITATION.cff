@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use KaiIndex, please cite both the upstream pyfaidx work and KaiIndex."
+title: "KaiIndex: Rust-accelerated FASTA and BGZF indexing and slicing"
+version: "0.1.0rc1"
+license: "BSD-3-Clause"
+repository-code: "https://github.com/kairyu-compute/kaiindex"
+authors:
+  - family-names: "Shirley"
+    given-names: "Matthew D."
+  - name: "Kairyu Compute contributors"
+references:
+  - type: article
+    title: "Efficient 'pythonic' access to FASTA files using pyfaidx"
+    authors:
+      - family-names: "Shirley"
+        given-names: "Matthew D."
+      - family-names: "Ma"
+        given-names: "Zhaorong"
+      - family-names: "Pedersen"
+        given-names: "Brent S."
+      - family-names: "Wheelan"
+        given-names: "Sarah J."
+    year: 2015
+    doi: "10.7287/peerj.preprints.970v1"

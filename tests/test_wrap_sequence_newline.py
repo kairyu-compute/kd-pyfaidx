@@ -1,7 +1,7 @@
 import os
 import tempfile
 import pytest
-from pyfaidx import wrap_sequence
+from kaiindex import wrap_sequence
 
 def test_wrap_sequence_preserves_newline():
     seq = 'ACTG' * 5  # 20 bases

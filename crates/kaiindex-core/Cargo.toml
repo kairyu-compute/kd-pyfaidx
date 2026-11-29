@@ -1,0 +1,22 @@
+[package]
+name = "kaiindex-core"
+version = "0.1.0-rc.1"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "SIMD FASTA/BGZF indexing and zero-copy slicing core for KaiIndex"
+publish = false
+
+[lib]
+name = "_rust_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["dep:pyo3", "pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py311"], optional = true }
+libdeflater = "1.26"
+memchr = "2.7"
+memmap2 = "0.9"
+rayon = "1.12"

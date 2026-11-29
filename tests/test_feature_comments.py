@@ -1,6 +1,6 @@
 import os
 import pytest
-from pyfaidx import Fasta, FastaIndexingError
+from kaiindex import Fasta, FastaIndexingError
 
 
 def write(tmp_path, text, name='comments.fasta'):

@@ -1,0 +1,91 @@
+name: Three-Platform Wheel Build, Coexistence, and Parity CI
+
+on:
+  push:
+    branches: ["main", "release/*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel-and-parity-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            label: macos-arm64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+          - os: ubuntu-24.04
+            label: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+
+      - name: Build Python 3.12 sdist and wheel plus 3.11 and 3.13 wheels
+        run: |
+          uv build --python 3.12 --out-dir dist
+          uv build --python 3.11 --wheel --out-dir dist-matrix
+          uv build --python 3.13 --wheel --out-dir dist-matrix
+          rm -rf build kaiindex.egg-info
+          ls -lh dist dist-matrix
+
+      - name: Verify Python 3.11 and 3.13 zero-dependency wheel imports and license notices
+        run: |
+          python3 -c '
+          import glob, zipfile
+          for whl in sorted(glob.glob("dist/*.whl") + glob.glob("dist-matrix/*.whl")):
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+              assert any(n.endswith("licenses/LICENSE") for n in names), f"Missing LICENSE in {whl}"
+              assert any(n.endswith("licenses/THIRD_PARTY_NOTICES.md") for n in names), f"Missing THIRD_PARTY_NOTICES.md in {whl}"
+              assert not any("pyfaidx" in n for n in names), f"Unexpected pyfaidx path in {whl}"
+          print("All wheels verified clean with bundled LICENSE and THIRD_PARTY_NOTICES.md")
+          '
+          for pyver in 3.11 3.13; do
+            uv venv --python "${pyver}" ".venv-check-${pyver}"
+            uv pip install --python ".venv-check-${pyver}/bin/python" dist-matrix/kaiindex-0.1.0rc1-cp${pyver/./}-*.whl
+            (cd .. && "${OLDPWD}/.venv-check-${pyver}/bin/python" -c "import kaiindex, kaiindex._rust_core; info = kaiindex.backend_info(); assert info['active'] == 'rust' and info['libhts_linked'] is False; print('ok', '${pyver}', info)")
+            rm -rf ".venv-check-${pyver}"
+          done
+
+      - name: Install KaiIndex 0.1.0rc1 side-by-side with stock pyfaidx 0.9.3 on Python 3.12
+        run: |
+          uv venv --python 3.12 .venv-ci
+          uv pip install --python .venv-ci/bin/python "pyfaidx==0.9.3" biopython pytest dist/kaiindex-0.1.0rc1-cp312-*.whl
+          .venv-ci/bin/kaiindex --version
+          .venv-ci/bin/faidx --version
+
+      - name: Run full coexistence and unit test suite
+        run: |
+          .venv-ci/bin/pytest -q --rootdir=. --import-mode=importlib tests/
+
+      - name: Run differential FASTA, BGZF, and CLI parity against stock pyfaidx 0.9.3 (Rust default)
+        run: |
+          .venv-ci/bin/python tests/ci_kaiindex_parity.py \
+            --kaiindex-cli .venv-ci/bin/kaiindex \
+            --faidx-cli .venv-ci/bin/faidx \
+            --regions 10000
+
+      - name: Run differential parity under KAIINDEX_FORCE_PYTHON=1 fallback
+        env:
+          KAIINDEX_FORCE_PYTHON: "1"
+        run: |
+          .venv-ci/bin/python tests/ci_kaiindex_parity.py \
+            --kaiindex-cli .venv-ci/bin/kaiindex \
+            --faidx-cli .venv-ci/bin/faidx \
+            --regions 10000

@@ -1,5 +1,5 @@
 import pytest
-from pyfaidx import Fasta
+from kaiindex import Fasta
 
 Bio = pytest.importorskip("Bio.bgzf")
 

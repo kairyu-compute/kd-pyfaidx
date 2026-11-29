@@ -1,7 +1,7 @@
 import pytest
 
-from pyfaidx import BedError, bed_split
-from pyfaidx.cli import main
+from kaiindex import BedError, bed_split
+from kaiindex.cli import main
 
 
 @pytest.mark.parametrize('entry, expected', [

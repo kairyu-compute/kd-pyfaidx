@@ -1,19 +1,28 @@
-/build
-venv
-.venv
-__pycache__
-*.pyc
-.project
-.pydevproject
-.idea
-*.egg-info
-.tox
-.coverage
-.coverage.*
-tests/data/chr22*
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.dll
+*.pyd
+build/
+dist/
+dist-matrix/
+*.egg-info/
 .eggs/
-tests/data/genes.fasta.gz
-*~
-tests/data/genes.fasta.lower
-tests/data/genes.fasta
-tests/data/issue_141.fasta
+.pytest_cache/
+.hypothesis/
+.venv*
+venv/
+
+# Rust build artifacts
+target/
+
+# Temporary test outputs
+*.fa.fai
+*.fa.gz.fai
+*.fa.gz.gzi
+*.fasta.fai
+*.fasta.gz.fai
+*.fasta.gz.gzi
+.DS_Store

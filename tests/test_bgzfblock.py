@@ -1,6 +1,6 @@
 import struct
 import pytest
-from pyfaidx import BgzfBlock, make_virtual_offset
+from kaiindex import BgzfBlock, make_virtual_offset
 
 def test_bgzfblock_fields():
     block = BgzfBlock(10, 20, 30, 40)

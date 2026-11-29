@@ -1,6 +1,6 @@
 import pytest
 
-from pyfaidx import Sequence
+from kaiindex import Sequence
 
 
 @pytest.mark.parametrize('one_based', [False, True])

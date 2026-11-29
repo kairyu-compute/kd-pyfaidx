@@ -1,6 +1,6 @@
 import os
 import pytest
-from pyfaidx import Fasta
+from kaiindex import Fasta
 
 path = os.path.dirname(__file__)
 os.chdir(path)

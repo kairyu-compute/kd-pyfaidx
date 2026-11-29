@@ -1,7 +1,7 @@
 import os
 import tempfile
 import pytest
-from pyfaidx import Fasta
+from kaiindex import Fasta
 
 def make_long_fasta(tmp_path, seq_len=6_000_000):
     fasta_path = tmp_path / "longseq.fa"

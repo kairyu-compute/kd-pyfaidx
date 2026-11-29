@@ -1,46 +1,48 @@
 [build-system]
-requires = ["setuptools>=45", "setuptools_scm[toml]>=6.2", "wheel"]
+requires = ["setuptools>=77.0.3", "setuptools-rust>=1.10"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pyfaidx"
+name = "kaiindex"
+version = "0.1.0rc1"
 authors = [
-    { name="Matthew Shirley", email="mdshw5@gmail.com"}
+    { name = "Matthew Shirley", email = "mdshw5@gmail.com" },
+    { name = "Kairyu Compute contributors" },
 ]
-description = "pyfaidx: efficient pythonic random access to fasta subsequences"
-readme = "README.rst"
-requires-python = ">=3.7"
-license = {text = "BSD-3-Clause"}
+description = "KaiIndex: BSD-3-Clause Rust-accelerated FASTA and BGZF indexing and slicing compatible with pyfaidx and faidx"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Science/Research",
     "Natural Language :: English",
-    "Operating System :: Unix",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.7",
-    "Programming Language :: Python :: Implementation :: PyPy",
-    "Topic :: Scientific/Engineering :: Bio-Informatics"
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
-dependencies = [
-    "importlib_metadata; python_version < '3.8'",
-    "packaging"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
 ]
-dynamic = ["version"]
 
 [project.urls]
-"Homepage" = "https://github.com/mdshw5/pyfaidx/"
-"Author homepage" = "http://mattshirley.com"
+"Homepage" = "https://github.com/kairyu-compute/kaiindex"
+"Upstream" = "https://github.com/mdshw5/pyfaidx"
 
 [project.scripts]
-faidx = "pyfaidx.cli:main"
+kaiindex = "kaiindex.cli:main"
 
-[tool.setuptools_scm]
-local_scheme = "no-local-version"
+[tool.setuptools.packages.find]
+include = ["kaiindex*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
-addopts = "--doctest-modules pyfaidx/__init__.py tests"
+testpaths = ["tests"]
