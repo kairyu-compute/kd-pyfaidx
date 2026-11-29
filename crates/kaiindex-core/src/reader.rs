@@ -16,6 +16,7 @@ use crate::complement::{
     complement_in_place, reverse_complement_in_place, reverse_in_place, uppercase_in_place,
 };
 use crate::fai::{defline_from_chunk, FaiRecord, KaiError};
+use crate::memory::run_bounded;
 
 enum Backing {
     Plain(Option<Mmap>),
@@ -51,6 +52,7 @@ pub struct IndexedFastaCore {
     backing: RwLock<Backing>,
     table: RwLock<IndexTable>,
     cache_bytes: AtomicUsize,
+    max_threads: AtomicUsize,
 }
 
 impl IndexedFastaCore {
@@ -58,6 +60,7 @@ impl IndexedFastaCore {
         fasta_path: &Path,
         records: Vec<FaiRecord>,
         cache_bytes: Option<usize>,
+        max_threads: usize,
     ) -> Result<Self, KaiError> {
         let file = File::open(fasta_path).map_err(|e| {
             KaiError::Io(format!(
@@ -76,12 +79,14 @@ impl IndexedFastaCore {
             None
         };
         let budget = cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES);
+        let threads = max_threads.clamp(1, 8);
         Ok(Self {
             filename: fasta_path.display().to_string(),
             is_bgzf: false,
             backing: RwLock::new(Backing::Plain(mmap)),
             table: RwLock::new(IndexTable::from_records(records)),
             cache_bytes: AtomicUsize::new(budget),
+            max_threads: AtomicUsize::new(threads),
         })
     }
 
@@ -90,16 +95,24 @@ impl IndexedFastaCore {
         records: Vec<FaiRecord>,
         gzi_entries: Vec<GziEntry>,
         cache_bytes: Option<usize>,
+        max_threads: usize,
     ) -> Result<Self, KaiError> {
         let budget = cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES);
-        let reader = BgzfReaderCore::open(fasta_path, gzi_entries, budget)?;
+        let threads = max_threads.clamp(1, 8);
+        let reader = BgzfReaderCore::open(fasta_path, gzi_entries, budget, threads)?;
         Ok(Self {
             filename: fasta_path.display().to_string(),
             is_bgzf: true,
             backing: RwLock::new(Backing::Bgzf(reader)),
             table: RwLock::new(IndexTable::from_records(records)),
             cache_bytes: AtomicUsize::new(budget),
+            max_threads: AtomicUsize::new(threads),
         })
+    }
+
+    #[inline]
+    pub fn max_threads(&self) -> usize {
+        self.max_threads.load(Ordering::Relaxed)
     }
 
     pub fn close(&self) {
@@ -480,6 +493,130 @@ impl IndexedFastaCore {
         Ok((out, final_end))
     }
 
+    /// Zero-allocation reusable-buffer single-region fetch (appends into cleared `out`
+    /// using reusable `scratch` for multi-line BGZF reads). Ideal for streaming CLI extraction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_one_record_into(
+        &self,
+        rec: &FaiRecord,
+        start: i64,
+        end: i64,
+        strict_bounds: bool,
+        default_seq: Option<u8>,
+        upper: bool,
+        rev: bool,
+        comp: bool,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<i64, KaiError> {
+        out.clear();
+        let start0 = start - 1;
+        if start0 < 0 {
+            return Err(KaiError::Fetch(
+                "Requested start coordinate must be greater than 1.".to_string(),
+            ));
+        }
+        let seq_len = end - start0;
+        let effective_strict = strict_bounds || self.is_bgzf;
+        if seq_len < 0 && effective_strict {
+            return Err(KaiError::Fetch(format!(
+                "Requested coordinates start={} end={} are invalid.\n",
+                start, end
+            )));
+        }
+        if end > rec.rlen as i64 && effective_strict {
+            if self.is_bgzf {
+                return Err(KaiError::Fetch(format!(
+                    "Requested end coordinate {} outside of {}. \
+                     strict_bounds=False is incompatible with BGZF compressed files.\n",
+                    end, rec.name
+                )));
+            }
+            return Err(KaiError::Fetch(format!(
+                "Requested end coordinate {} outside of {}.\n",
+                end, rec.name
+            )));
+        }
+
+        if seq_len > 0 && (start0 as u64) < rec.rlen && rec.rlen > 0 && rec.lenc > 0 {
+            let s0 = start0 as u64;
+            let clamped_end = (end as u64).min(rec.rlen);
+            let guard = self.backing.read().unwrap();
+            match &*guard {
+                Backing::Plain(Some(mmap)) => {
+                    Self::extract_plain_slice(mmap, rec, s0, clamped_end, out);
+                }
+                Backing::Plain(None) => {}
+                Backing::Bgzf(bgzf) => {
+                    let l0 = s0 / rec.lenc;
+                    let c0 = s0 % rec.lenc;
+                    let l1 = (clamped_end - 1) / rec.lenc;
+                    let c1 = (clamped_end - 1) % rec.lenc;
+                    let b_first = rec.offset + l0 * rec.lenb + c0;
+                    if l0 == l1 {
+                        let n = (clamped_end - s0) as usize;
+                        bgzf.read_uncompressed_into(b_first, n, out)?;
+                    } else {
+                        let raw_len = ((l1 - l0) * rec.lenb + c1 + 1 - c0) as usize;
+                        scratch.clear();
+                        bgzf.read_uncompressed_into(b_first, raw_len, scratch)?;
+                        Self::strip_lines_from_raw_chunk(scratch, rec, s0, clamped_end, out);
+                    }
+                }
+                Backing::Closed => {
+                    return Err(KaiError::Io(
+                        "I/O operation on closed FASTA reader.".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Self::finalize_sequence(out, start0, end, default_seq, upper, rev, comp)
+    }
+
+    /// Prefetch BGZF blocks needed for a small streaming chunk of `(rec, start0, end0)` items
+    /// (no-op on plain `mmap`, bounded strictly by `cache_bytes` and `max_threads`).
+    pub fn prefetch_bgzf_chunk(&self, items: &[(FaiRecord, i64, i64)]) -> Result<(), KaiError> {
+        if !self.is_bgzf || items.is_empty() {
+            return Ok(());
+        }
+        let guard = self.backing.read().unwrap();
+        let Backing::Bgzf(ref bgzf) = *guard else {
+            return Ok(());
+        };
+        let max_blocks = (bgzf.cache_bytes() / BGZF_MAX_BLOCK_SIZE).max(4);
+        let mut unique_blocks: Vec<usize> = Vec::new();
+        for (rec, start0, end0) in items {
+            if *start0 < 0 || *end0 <= *start0 || rec.rlen == 0 || rec.lenc == 0 {
+                continue;
+            }
+            let s0 = (*start0 as u64).min(rec.rlen);
+            let e0 = (*end0 as u64).min(rec.rlen);
+            if s0 >= e0 {
+                continue;
+            }
+            let l0 = s0 / rec.lenc;
+            let c0 = s0 % rec.lenc;
+            let l1 = (e0 - 1) / rec.lenc;
+            let c1 = (e0 - 1) % rec.lenc;
+            let b_first = rec.offset + l0 * rec.lenb + c0;
+            let raw_len = ((l1 - l0) * rec.lenb + c1 + 1 - c0) as usize;
+            let (fb, lb) = bgzf.block_range(b_first, raw_len);
+            for b in fb..=lb {
+                unique_blocks.push(b);
+            }
+        }
+        if unique_blocks.is_empty() {
+            return Ok(());
+        }
+        unique_blocks.sort_unstable();
+        unique_blocks.dedup();
+        if unique_blocks.len() <= max_blocks {
+            bgzf.prefetch_blocks_parallel(&unique_blocks)?;
+        }
+        Ok(())
+    }
+
     /// Batch-fetch multiple regions in original order.
     ///
     /// - If `one_based` is `true`, each `(name, start, end)` is 1-based closed `[start, end]`.
@@ -623,8 +760,11 @@ impl IndexedFastaCore {
                         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
                 };
 
-                if n >= 512 {
-                    resolved.par_iter().map(extract_one).collect()
+                let threads = self.max_threads();
+                if n >= 512 && threads > 1 {
+                    run_bounded(threads, n / 256, || {
+                        resolved.par_iter().map(extract_one).collect()
+                    })
                 } else {
                     resolved.iter().map(extract_one).collect()
                 }
@@ -660,7 +800,8 @@ impl IndexedFastaCore {
                 // Sort by starting block to maximize cache reuse and bound RAM strictly.
                 nonempty_items.sort_unstable_by_key(|&(fb, lb, _)| (fb, lb));
 
-                let max_blocks = (bgzf.cache_bytes() / BGZF_MAX_BLOCK_SIZE).max(8);
+                let max_blocks = (bgzf.cache_bytes() / BGZF_MAX_BLOCK_SIZE).max(4);
+                let threads = self.max_threads();
                 let mut cursor = 0usize;
 
                 while cursor < nonempty_items.len() {
@@ -688,51 +829,57 @@ impl IndexedFastaCore {
                     let block_map = bgzf.load_blocks_map(&unique_blocks)?;
                     let window_slice = &nonempty_items[win_start..cursor];
 
-                    let extracted: Result<Vec<(usize, String)>, KaiError> = window_slice
-                        .par_iter()
-                        .map(|&(_, _, orig_idx)| {
-                            let q = &resolved[orig_idx];
-                            let rec = &table.records[q.rec_idx];
-                            let req_len = (q.end - q.start0).max(0) as usize;
-                            let mut out = Vec::with_capacity(req_len);
-                            if q.single_line {
-                                bgzf.read_uncompressed_from_map(
-                                    q.b_first,
-                                    q.raw_len,
-                                    &block_map,
-                                    &mut out,
-                                )?;
-                            } else {
-                                let mut raw = Vec::with_capacity(q.raw_len);
-                                bgzf.read_uncompressed_from_map(
-                                    q.b_first,
-                                    q.raw_len,
-                                    &block_map,
-                                    &mut raw,
-                                )?;
-                                Self::strip_lines_from_raw_chunk(
-                                    &raw,
-                                    rec,
-                                    q.start0 as u64,
-                                    q.clamped_end,
-                                    &mut out,
-                                );
-                            }
-                            let _ = Self::finalize_sequence(
+                    let extract_bgzf_item = |&(_, _, orig_idx): &(usize, usize, usize)| -> Result<(usize, String), KaiError> {
+                        let q = &resolved[orig_idx];
+                        let rec = &table.records[q.rec_idx];
+                        let req_len = (q.end - q.start0).max(0) as usize;
+                        let mut out = Vec::with_capacity(req_len);
+                        if q.single_line {
+                            bgzf.read_uncompressed_from_map(
+                                q.b_first,
+                                q.raw_len,
+                                &block_map,
                                 &mut out,
-                                q.start0,
-                                q.end,
-                                default_seq,
-                                upper,
-                                rev,
-                                comp,
                             )?;
-                            let s = String::from_utf8(out).unwrap_or_else(|e| {
-                                String::from_utf8_lossy(e.as_bytes()).into_owned()
-                            });
-                            Ok((orig_idx, s))
-                        })
-                        .collect();
+                        } else {
+                            let mut raw = Vec::with_capacity(q.raw_len);
+                            bgzf.read_uncompressed_from_map(
+                                q.b_first,
+                                q.raw_len,
+                                &block_map,
+                                &mut raw,
+                            )?;
+                            Self::strip_lines_from_raw_chunk(
+                                &raw,
+                                rec,
+                                q.start0 as u64,
+                                q.clamped_end,
+                                &mut out,
+                            );
+                        }
+                        let _ = Self::finalize_sequence(
+                            &mut out,
+                            q.start0,
+                            q.end,
+                            default_seq,
+                            upper,
+                            rev,
+                            comp,
+                        )?;
+                        let s = String::from_utf8(out).unwrap_or_else(|e| {
+                            String::from_utf8_lossy(e.as_bytes()).into_owned()
+                        });
+                        Ok((orig_idx, s))
+                    };
+
+                    let extracted: Result<Vec<(usize, String)>, KaiError> =
+                        if window_slice.len() >= 256 && threads > 1 {
+                            run_bounded(threads, window_slice.len() / 128, || {
+                                window_slice.par_iter().map(extract_bgzf_item).collect()
+                            })
+                        } else {
+                            window_slice.iter().map(extract_bgzf_item).collect()
+                        };
 
                     for (orig_idx, seq) in extracted? {
                         results[orig_idx] = seq;
@@ -762,7 +909,7 @@ mod tests {
         )
         .unwrap();
         let recs = build_plain_fai(&fa, Some(&fai)).unwrap();
-        let core = IndexedFastaCore::open_plain(&fa, recs, None).unwrap();
+        let core = IndexedFastaCore::open_plain(&fa, recs, None, 2).unwrap();
 
         let (s1, e1) = core
             .fetch_one("chr1", 1, 10, false, None, false, false, false)
@@ -859,10 +1006,11 @@ mod tests {
         bgzf.extend_from_slice(&make_bgzf_block(b""));
         std::fs::write(&fa_gz, &bgzf).unwrap();
 
-        let (recs, _) = build_bgzf_indices(&fa_gz, Some(&fai), Some(&gzi), 128 * 1024).unwrap();
+        let (recs, _) =
+            build_bgzf_indices(&fa_gz, Some(&fai), Some(&gzi), 128 * 1024, Some(16), 2).unwrap();
         let gzi_entries = read_gzi_file(&gzi).unwrap();
         // Force a tiny 128 KiB cache (only 2 blocks!) so fetch_many must page windows & evict
-        let core = IndexedFastaCore::open_bgzf(&fa_gz, recs.unwrap(), gzi_entries, Some(128 * 1024)).unwrap();
+        let core = IndexedFastaCore::open_bgzf(&fa_gz, recs.unwrap(), gzi_entries, Some(128 * 1024), 2).unwrap();
 
         let queries = vec![
             ("chr1".to_string(), 300_000, 300_250),
@@ -885,7 +1033,8 @@ mod tests {
         let w = comp.gzip_compress(b">c\nACGT\n", &mut gz).unwrap();
         gz.truncate(w);
         std::fs::write(&bad_gz, &gz).unwrap();
-        let err = build_bgzf_indices(&bad_gz, Some(&fai), Some(&gzi), 128 * 1024).unwrap_err();
+        let err =
+            build_bgzf_indices(&bad_gz, Some(&fai), Some(&gzi), 128 * 1024, Some(16), 2).unwrap_err();
         assert!(matches!(err, KaiError::UnsupportedCompression(_)));
 
         let _ = std::fs::remove_dir_all(&dir);

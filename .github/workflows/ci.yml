@@ -58,15 +58,15 @@ jobs:
           '
           for pyver in 3.11 3.13; do
             uv venv --python "${pyver}" ".venv-check-${pyver}"
-            uv pip install --python ".venv-check-${pyver}/bin/python" dist-matrix/kaiindex-0.1.0rc1-cp${pyver/./}-*.whl
-            (cd .. && "${OLDPWD}/.venv-check-${pyver}/bin/python" -c "import kaiindex, kaiindex._rust_core; info = kaiindex.backend_info(); assert info['active'] == 'rust' and info['libhts_linked'] is False; print('ok', '${pyver}', info)")
+            uv pip install --python ".venv-check-${pyver}/bin/python" dist-matrix/kaiindex-0.1.0rc2-cp${pyver/./}-*.whl
+            (cd .. && "${OLDPWD}/.venv-check-${pyver}/bin/python" -c "import kaiindex, kaiindex._rust_core; info = kaiindex.backend_info(); prof = kaiindex.memory_profile(); assert info['active'] == 'rust' and info['libhts_linked'] is False and prof['tier'] in ('low', 'moderate', 'high'); print('ok', '${pyver}', info, prof)")
             rm -rf ".venv-check-${pyver}"
           done
 
-      - name: Install KaiIndex 0.1.0rc1 side-by-side with stock pyfaidx 0.9.3 on Python 3.12
+      - name: Install KaiIndex 0.1.0rc2 side-by-side with stock pyfaidx 0.9.3 on Python 3.12
         run: |
           uv venv --python 3.12 .venv-ci
-          uv pip install --python .venv-ci/bin/python "pyfaidx==0.9.3" biopython pytest dist/kaiindex-0.1.0rc1-cp312-*.whl
+          uv pip install --python .venv-ci/bin/python "pyfaidx==0.9.3" biopython pytest dist/kaiindex-0.1.0rc2-cp312-*.whl
           .venv-ci/bin/kaiindex --version
           .venv-ci/bin/faidx --version
 

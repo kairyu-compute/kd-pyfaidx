@@ -1,10 +1,10 @@
 # Third-Party Notices
 
-KaiIndex (`0.1.0rc1`) is derived from **pyfaidx `v0.9.3`** (`https://github.com/mdshw5/pyfaidx`, commit `aa63515a2f32e66b91e86e234cf1f89f5c29f9b4`), licensed under the BSD-3-Clause License (`Copyright 2015, The Johns Hopkins University All rights reserved.`). See `LICENSE` for the full license text.
+KaiIndex (`0.1.0rc2`) is derived from **pyfaidx `v0.9.3`** (`https://github.com/mdshw5/pyfaidx`, commit `aa63515a2f32e66b91e86e234cf1f89f5c29f9b4`), licensed under the BSD-3-Clause License (`Copyright 2015, The Johns Hopkins University All rights reserved.`). See `LICENSE` for the full license text.
 
 ## Python runtime dependencies
 
-KaiIndex (`0.1.0rc1`) requires zero third-party Python runtime packages. Standard-library modules handle fallback BGZF decompression (`zlib`), file timestamps, and CLI parsing. Optional integrations (`fsspec` for remote files, `PyVCF3` for `FastaVariant`) remain optional imports.
+KaiIndex (`0.1.0rc2`) requires zero third-party Python runtime packages. Standard-library modules handle fallback BGZF decompression (`zlib`), file timestamps, and CLI parsing. Optional integrations (`fsspec` for remote files, `PyVCF3` for `FastaVariant`) remain optional imports.
 
 ## Rust (`kaiindex._rust_core`) Cargo crate inventory (`Cargo.lock`)
 
@@ -38,4 +38,4 @@ All 27 external Cargo dependencies linked or used at build time for `crates/kaii
 - `target-lexicon` (`0.13.6`): Apache-2.0 WITH LLVM-exception
 - `unicode-ident` (`1.0.27`): (MIT OR Apache-2.0) AND Unicode-3.0
 
-Additional modifications developed by Kairyu Compute contributors (`0.1.0rc1`) remain in a private release candidate repository pending institutional release clearance.
+Additional modifications developed by Kairyu Compute contributors (`0.1.0rc2`) remain in a private release candidate repository pending institutional release clearance.

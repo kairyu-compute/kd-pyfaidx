@@ -1,9 +1,9 @@
 [package]
 name = "kaiindex-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 edition = "2021"
 license = "BSD-3-Clause"
-description = "SIMD FASTA/BGZF indexing and zero-copy slicing core for KaiIndex"
+description = "SIMD FASTA/BGZF indexing and RAM-aware zero-copy slicing core for KaiIndex"
 publish = false
 
 [lib]
@@ -16,6 +16,7 @@ extension-module = ["dep:pyo3", "pyo3/extension-module"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py311"], optional = true }
+libc = "0.2"
 libdeflater = "1.26"
 memchr = "2.7"
 memmap2 = "0.9"

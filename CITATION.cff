@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use KaiIndex, please cite both the upstream pyfaidx work and KaiIndex."
 title: "KaiIndex: Rust-accelerated FASTA and BGZF indexing and slicing"
-version: "0.1.0rc1"
+version: "0.1.0rc2"
 license: "BSD-3-Clause"
 repository-code: "https://github.com/kairyu-compute/kaiindex"
 authors:

@@ -25,7 +25,7 @@ from kaiindex import (
     _true_filt_fn,
     bed_split,
     get_valid_filename,
-    parse_memory_budget,
+    memory_profile,
     ucsc_split,
     wrap_sequence,
 )
@@ -115,7 +115,7 @@ def write_sequence(args):
     else:
         key_function = eval(args.header_function)
 
-    cache_bytes = parse_memory_budget(args.memory_budget)
+    prof = memory_profile(args.memory_budget, for_cli=True)
 
     fasta = Fasta(
         args.fasta,
@@ -127,7 +127,8 @@ def write_sequence(args):
         read_long_names=args.long_names,
         rebuild=not args.no_rebuild,
         duplicate_action=args.duplicates_action,
-        cache_bytes=cache_bytes,
+        memory_budget=args.memory_budget,
+        _for_cli=True,
     )
 
     try:
@@ -175,6 +176,7 @@ def write_sequence(args):
                     transform=args.transform,
                     newline=newline,
                     no_output=args.no_output,
+                    chunk_size=prof["cli_chunk_size"],
                 )
             except _rust_core.RustBedError as exc:
                 raise BedError(str(exc)) from exc
@@ -421,7 +423,7 @@ def _build_parser():
         "--memory-budget",
         type=str,
         default=None,
-        help="bounded BGZF block cache memory budget (e.g. 64M, 256M, 1G; default: 64M)",
+        help="bounded memory budget (e.g. 8M, 64M, 1G; overrides KAIINDEX_MEMORY_BUDGET and automatic RAM-tier detection)",
     )
     _input.add_argument(
         "--build-index",

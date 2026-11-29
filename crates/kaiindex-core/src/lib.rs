@@ -1,13 +1,15 @@
-//! PyO3 `cp311-abi3` Rust acceleration core for KaiIndex 0.1.0rc1.
+//! PyO3 `cp311-abi3` Rust acceleration core for KaiIndex 0.1.0rc2.
 //!
-//! Provides SIMD-accelerated `.fai` indexing, parallel `libdeflater` BGZF `.fa.gz` + `.gzi`
-//! indexing, zero-copy `mmap` random-access FASTA slicing, bounded-RAM LRU-cached BGZF
-//! random-access slicing, fast LUT complement/reverse-complement, and streaming CLI BED extraction.
+//! Provides host/cgroup RAM-aware resource policies, SIMD-accelerated `.fai` indexing,
+//! bounded-RAM parallel `libdeflater` BGZF `.fa.gz` + `.gzi` indexing, zero-copy `mmap`
+//! random-access FASTA slicing, windowed LRU-cached BGZF random-access slicing, fast LUT
+//! complement/reverse-complement, and O(1)-RAM streaming CLI BED extraction.
 
 pub mod bgzf;
 pub mod cli_fast;
 pub mod complement;
 pub mod fai;
+pub mod memory;
 pub mod reader;
 
 #[cfg(feature = "extension-module")]
@@ -23,7 +25,6 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 #[cfg(feature = "extension-module")]
 use crate::bgzf::{
     build_bgzf_indices, read_gzi_file, scan_bgzf_blocks, write_gzi_file, GziEntry,
-    DEFAULT_CACHE_BYTES,
 };
 #[cfg(feature = "extension-module")]
 use crate::cli_fast::{cli_extract, CliExtractOptions};
@@ -31,6 +32,8 @@ use crate::cli_fast::{cli_extract, CliExtractOptions};
 use crate::complement::{complement_bytes, reverse_complement_bytes};
 #[cfg(feature = "extension-module")]
 use crate::fai::{build_plain_fai, read_fai_file, FaiRecord, KaiError};
+#[cfg(feature = "extension-module")]
+use crate::memory::resolve_memory_policy;
 #[cfg(feature = "extension-module")]
 use crate::reader::IndexedFastaCore;
 
@@ -94,16 +97,53 @@ fn parse_default_byte(default_seq: Option<&str>) -> PyResult<Option<u8>> {
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
+#[pyo3(signature = (explicit_budget_bytes=None, for_cli=false))]
+fn memory_profile_native<'py>(
+    py: Python<'py>,
+    explicit_budget_bytes: Option<u64>,
+    for_cli: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pol = resolve_memory_policy(explicit_budget_bytes).map_err(PyValueError::new_err)?;
+    let d = PyDict::new(py);
+    d.set_item("total_bytes", pol.total_bytes)?;
+    d.set_item("available_bytes", pol.available_bytes)?;
+    d.set_item("cgroup_limit_bytes", pol.cgroup_limit_bytes)?;
+    d.set_item("tier", pol.tier.as_str())?;
+    d.set_item(
+        "cache_bytes",
+        if for_cli {
+            pol.cli_cache_bytes
+        } else {
+            pol.cache_bytes
+        },
+    )?;
+    d.set_item("api_cache_bytes", pol.cache_bytes)?;
+    d.set_item("cli_cache_bytes", pol.cli_cache_bytes)?;
+    d.set_item("cli_chunk_size", pol.cli_chunk_size)?;
+    d.set_item("iter_chunk_size", pol.iter_chunk_size)?;
+    d.set_item("bgzf_index_batch_blocks", pol.bgzf_index_batch_blocks)?;
+    d.set_item("max_threads", pol.max_threads)?;
+    d.set_item("budget_source", pol.budget_source.as_str())?;
+    d.set_item("explicit_budget_bytes", pol.explicit_budget_bytes)?;
+    Ok(d)
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
 fn backend_metadata<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let pol = resolve_memory_policy(None).map_err(PyValueError::new_err)?;
     let d = PyDict::new(py);
     d.set_item("engine", "rust-abi3")?;
     d.set_item("abi", "cp311-abi3")?;
     d.set_item("crate_version", env!("CARGO_PKG_VERSION"))?;
     d.set_item("libhts_linked", false)?;
-    d.set_item("bgzf_engine", "libdeflater+rayon")?;
+    d.set_item("bgzf_engine", "libdeflater+bounded-rayon")?;
     d.set_item("simd_memchr", true)?;
     d.set_item("mmap", true)?;
-    d.set_item("default_cache_bytes", DEFAULT_CACHE_BYTES)?;
+    d.set_item("ram_aware", true)?;
+    d.set_item("tier", pol.tier.as_str())?;
+    d.set_item("default_cache_bytes", pol.cache_bytes)?;
+    d.set_item("max_threads", pol.max_threads)?;
     Ok(d)
 }
 
@@ -145,22 +185,29 @@ fn build_plain_fai_native(
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (fasta_path, fai_path=None, gzi_path=None, cache_bytes=None))]
+#[pyo3(signature = (fasta_path, fai_path=None, gzi_path=None, cache_bytes=None, batch_blocks=None, max_threads=None))]
 fn build_bgzf_indices_native(
     py: Python<'_>,
     fasta_path: String,
     fai_path: Option<String>,
     gzi_path: Option<String>,
     cache_bytes: Option<usize>,
+    batch_blocks: Option<usize>,
+    max_threads: Option<usize>,
 ) -> PyResult<(Option<Vec<FaiTuple>>, Vec<(u64, u32, u64, u32)>)> {
-    let budget = cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES);
+    let pol = resolve_memory_policy(cache_bytes.map(|b| b as u64)).map_err(PyValueError::new_err)?;
+    let eff_cache = cache_bytes.unwrap_or(pol.cache_bytes);
+    let eff_batch = batch_blocks.or(Some(pol.bgzf_index_batch_blocks));
+    let eff_threads = max_threads.unwrap_or(pol.max_threads);
     let (recs_opt, blocks) = py
         .detach(|| {
             build_bgzf_indices(
                 Path::new(&fasta_path),
                 fai_path.as_deref().map(Path::new),
                 gzi_path.as_deref().map(Path::new),
-                budget,
+                eff_cache,
+                eff_batch,
+                eff_threads,
             )
         })
         .map_err(map_err)?;
@@ -230,34 +277,48 @@ pub struct PyRustFaidx {
 #[pymethods]
 impl PyRustFaidx {
     #[staticmethod]
-    #[pyo3(signature = (fasta_path, records, cache_bytes=None))]
+    #[pyo3(signature = (fasta_path, records, cache_bytes=None, max_threads=None))]
     fn open_plain(
         fasta_path: String,
         records: Vec<FaiTuple>,
         cache_bytes: Option<usize>,
+        max_threads: Option<usize>,
     ) -> PyResult<Self> {
+        let pol = resolve_memory_policy(None).map_err(PyValueError::new_err)?;
         let recs: Vec<FaiRecord> = records.into_iter().map(tuple_to_record).collect();
-        let core =
-            IndexedFastaCore::open_plain(Path::new(&fasta_path), recs, cache_bytes).map_err(map_err)?;
+        let core = IndexedFastaCore::open_plain(
+            Path::new(&fasta_path),
+            recs,
+            Some(cache_bytes.unwrap_or(pol.cache_bytes)),
+            max_threads.unwrap_or(pol.max_threads),
+        )
+        .map_err(map_err)?;
         Ok(Self { core })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (fasta_path, records, gzi_entries, cache_bytes=None))]
+    #[pyo3(signature = (fasta_path, records, gzi_entries, cache_bytes=None, max_threads=None))]
     fn open_bgzf(
         fasta_path: String,
         records: Vec<FaiTuple>,
         gzi_entries: Vec<(u64, u64)>,
         cache_bytes: Option<usize>,
+        max_threads: Option<usize>,
     ) -> PyResult<Self> {
+        let pol = resolve_memory_policy(None).map_err(PyValueError::new_err)?;
         let recs: Vec<FaiRecord> = records.into_iter().map(tuple_to_record).collect();
         let gzi: Vec<GziEntry> = gzi_entries
             .into_iter()
             .map(|(cstart, ustart)| GziEntry { cstart, ustart })
             .collect();
-        let core =
-            IndexedFastaCore::open_bgzf(Path::new(&fasta_path), recs, gzi, cache_bytes)
-                .map_err(map_err)?;
+        let core = IndexedFastaCore::open_bgzf(
+            Path::new(&fasta_path),
+            recs,
+            gzi,
+            Some(cache_bytes.unwrap_or(pol.cache_bytes)),
+            max_threads.unwrap_or(pol.max_threads),
+        )
+        .map_err(map_err)?;
         Ok(Self { core })
     }
 
@@ -278,6 +339,11 @@ impl PyRustFaidx {
     #[setter]
     fn set_cache_bytes(&self, value: usize) {
         self.core.set_cache_bytes(value);
+    }
+
+    #[getter]
+    fn max_threads(&self) -> usize {
+        self.core.max_threads()
     }
 
     fn clear_cache(&self) {
@@ -352,7 +418,7 @@ impl PyRustFaidx {
         Ok(PyString::new(py, s))
     }
 
-    /// Batch-fetch multiple `(name, start, end)` regions (parallelized in Rust, GIL released).
+    /// Batch-fetch multiple `(name, start, end)` regions (bounded threads, GIL released).
     #[pyo3(signature = (regions, one_based=false, strict_bounds=false, default_seq=None, upper=false, rev=false, comp=false))]
     #[allow(clippy::too_many_arguments)]
     fn fetch_many<'py>(
@@ -381,7 +447,7 @@ impl PyRustFaidx {
         Ok(list)
     }
 
-    /// Streaming Rust CLI extractor for BED files or UCSC region lists.
+    /// Streaming O(1)-RAM Rust CLI extractor for BED files or UCSC region lists.
     #[pyo3(signature = (
         bed_path=None,
         regions=None,
@@ -399,7 +465,8 @@ impl PyRustFaidx {
         default_seq=None,
         transform=None,
         newline="\n",
-        no_output=false
+        no_output=false,
+        chunk_size=512
     ))]
     #[allow(clippy::too_many_arguments)]
     fn cli_extract<'py>(
@@ -422,6 +489,7 @@ impl PyRustFaidx {
         transform: Option<String>,
         newline: &str,
         no_output: bool,
+        chunk_size: usize,
     ) -> PyResult<(Option<Bound<'py, PyBytes>>, Vec<String>)> {
         let pad = parse_default_byte(default_seq)?;
         let opts = CliExtractOptions {
@@ -438,6 +506,7 @@ impl PyRustFaidx {
             transform,
             newline: newline.to_string(),
             no_output,
+            chunk_size,
         };
         let res = py
             .detach(|| {
@@ -467,6 +536,7 @@ fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<RustUnsupportedCompressionError>(),
     )?;
     m.add_class::<PyRustFaidx>()?;
+    m.add_function(wrap_pyfunction!(memory_profile_native, m)?)?;
     m.add_function(wrap_pyfunction!(backend_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(complement_native, m)?)?;
     m.add_function(wrap_pyfunction!(reverse_complement_native, m)?)?;

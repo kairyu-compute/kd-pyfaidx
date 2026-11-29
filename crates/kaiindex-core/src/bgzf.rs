@@ -1,6 +1,7 @@
 //! Zero-`libhts` BGZF block scanner, parallel `libdeflater`+`rayon` `.fai`/`.gzi`
 //! indexer, and bounded-RAM windowed LRU-cached BGZF random-access reader.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -12,9 +13,10 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::fai::{write_fai_file, FaiRecord, FaiScanner, KaiError};
+use crate::memory::{run_bounded, HIGH_TIER_API_CACHE_BYTES};
 
 pub const BGZF_MAX_BLOCK_SIZE: usize = 65_536;
-pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+pub const DEFAULT_CACHE_BYTES: usize = HIGH_TIER_API_CACHE_BYTES; // 16 MiB (high-tier API default)
 
 /// Full BGZF block metadata obtained from scanning BGZF headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,16 +254,18 @@ pub fn decompress_bgzf_block(
     Ok(out)
 }
 
-/// Parallel `libdeflater` + `rayon` BGZF `.fai` and `.gzi` builder with bounded RAM.
+/// Parallel `libdeflater` + bounded `rayon` BGZF `.fai` and `.gzi` builder with bounded RAM.
 ///
-/// Scans block headers once, decompresses blocks in bounded batches in parallel across
-/// CPU cores, feeds decompressed blocks in order into `FaiScanner`, and writes `.fai`
-/// and/or `.gzi` atomically upon success.
+/// Scans block headers once, decompresses blocks in bounded batches (`<= 32` blocks in low-RAM
+/// mode, `<= 64` blocks normally) using a bounded worker pool (`max_threads`), feeds
+/// decompressed blocks in order into `FaiScanner`, and writes `.fai` and/or `.gzi` atomically.
 pub fn build_bgzf_indices(
     fasta_path: &Path,
     fai_path: Option<&Path>,
     gzi_path: Option<&Path>,
     cache_bytes: usize,
+    batch_blocks_override: Option<usize>,
+    max_threads: usize,
 ) -> Result<(Option<Vec<FaiRecord>>, Vec<BgzfBlockMeta>), KaiError> {
     let file = File::open(fasta_path).map_err(|e| {
         KaiError::Io(format!(
@@ -286,33 +290,63 @@ pub fn build_bgzf_indices(
 
     let fai_records = if let Some(out_fai) = fai_path {
         let mut scanner = FaiScanner::new(fasta_path.display().to_string());
-        let batch_blocks = (cache_bytes / BGZF_MAX_BLOCK_SIZE).clamp(16, 256);
+        let batch_blocks = batch_blocks_override
+            .unwrap_or_else(|| (cache_bytes / BGZF_MAX_BLOCK_SIZE).clamp(4, 64))
+            .clamp(4, 64);
 
         for batch in blocks.chunks(batch_blocks) {
-            let decompressed: Result<Vec<Vec<u8>>, KaiError> = batch
-                .par_iter()
-                .map_init(Decompressor::new, |decomp, blk| {
-                    if blk.ulen == 0 {
-                        // Validate empty intermediate block too.
-                        let _ = decompress_bgzf_block(
-                            decomp,
-                            &mmap,
-                            blk.cstart as usize,
-                            blk.clen as usize,
-                            0,
-                        )?;
-                        Ok(Vec::new())
-                    } else {
-                        decompress_bgzf_block(
-                            decomp,
-                            &mmap,
-                            blk.cstart as usize,
-                            blk.clen as usize,
-                            blk.ulen as usize,
-                        )
-                    }
+            let decompressed: Result<Vec<Vec<u8>>, KaiError> = if max_threads <= 1 || batch.len() <= 2 {
+                let mut decomp = Decompressor::new();
+                batch
+                    .iter()
+                    .map(|blk| {
+                        if blk.ulen == 0 {
+                            let _ = decompress_bgzf_block(
+                                &mut decomp,
+                                &mmap,
+                                blk.cstart as usize,
+                                blk.clen as usize,
+                                0,
+                            )?;
+                            Ok(Vec::new())
+                        } else {
+                            decompress_bgzf_block(
+                                &mut decomp,
+                                &mmap,
+                                blk.cstart as usize,
+                                blk.clen as usize,
+                                blk.ulen as usize,
+                            )
+                        }
+                    })
+                    .collect()
+            } else {
+                run_bounded(max_threads, batch.len(), || {
+                    batch
+                        .par_iter()
+                        .map_init(Decompressor::new, |decomp, blk| {
+                            if blk.ulen == 0 {
+                                let _ = decompress_bgzf_block(
+                                    decomp,
+                                    &mmap,
+                                    blk.cstart as usize,
+                                    blk.clen as usize,
+                                    0,
+                                )?;
+                                Ok(Vec::new())
+                            } else {
+                                decompress_bgzf_block(
+                                    decomp,
+                                    &mmap,
+                                    blk.cstart as usize,
+                                    blk.clen as usize,
+                                    blk.ulen as usize,
+                                )
+                            }
+                        })
+                        .collect()
                 })
-                .collect();
+            };
 
             for buf in decompressed? {
                 if !buf.is_empty() {
@@ -521,15 +555,25 @@ impl LruBlockCache {
     }
 }
 
+thread_local! {
+    static TLS_DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
+}
+
 /// Windowed LRU-cached random-access BGZF reader backed by `mmap` + `.gzi`.
 pub struct BgzfReaderCore {
     mmap: Mmap,
     entries: Vec<GziEntry>,
     cache: Mutex<LruBlockCache>,
+    max_threads: usize,
 }
 
 impl BgzfReaderCore {
-    pub fn open(fasta_path: &Path, gzi_entries: Vec<GziEntry>, cache_bytes: usize) -> Result<Self, KaiError> {
+    pub fn open(
+        fasta_path: &Path,
+        gzi_entries: Vec<GziEntry>,
+        cache_bytes: usize,
+        max_threads: usize,
+    ) -> Result<Self, KaiError> {
         let file = File::open(fasta_path).map_err(|e| {
             KaiError::Io(format!(
                 "Cannot read FASTA from file {}: {}",
@@ -552,7 +596,13 @@ impl BgzfReaderCore {
             mmap,
             entries: gzi_entries,
             cache: Mutex::new(LruBlockCache::new(cache_bytes)),
+            max_threads: max_threads.clamp(1, 8),
         })
+    }
+
+    #[inline]
+    pub fn max_threads(&self) -> usize {
+        self.max_threads
     }
 
     #[inline]
@@ -597,11 +647,13 @@ impl BgzfReaderCore {
         }
         let cstart = self.entries[block_idx].cstart as usize;
         let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
-        let mut decomp = Decompressor::new();
         let buf = if ulen == 0 {
             Vec::new()
         } else {
-            decompress_bgzf_block(&mut decomp, &self.mmap, cstart, clen, ulen)?
+            TLS_DECOMPRESSOR.with(|cell| {
+                let mut decomp = cell.borrow_mut();
+                decompress_bgzf_block(&mut decomp, &self.mmap, cstart, clen, ulen)
+            })?
         };
         let arc = Arc::new(buf);
         {
@@ -611,8 +663,8 @@ impl BgzfReaderCore {
         Ok(arc)
     }
 
-    /// Prefetch a deduplicated sorted list of block indices in parallel with `rayon`
-    /// using `libdeflater`, populating the LRU cache (bounded by `max_bytes`).
+    /// Prefetch a deduplicated sorted list of block indices using bounded threads
+    /// and `libdeflater`, populating the LRU cache (bounded by `max_bytes`).
     pub fn prefetch_blocks_parallel(&self, block_indices: &[usize]) -> Result<(), KaiError> {
         if block_indices.is_empty() {
             return Ok(());
@@ -629,19 +681,44 @@ impl BgzfReaderCore {
             return Ok(());
         }
 
-        let decompressed: Result<Vec<(usize, Arc<Vec<u8>>)>, KaiError> = missing
-            .par_iter()
-            .map_init(Decompressor::new, |decomp, &idx| {
-                let cstart = self.entries[idx].cstart as usize;
-                let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
-                let buf = if ulen == 0 {
-                    Vec::new()
-                } else {
-                    decompress_bgzf_block(decomp, &self.mmap, cstart, clen, ulen)?
-                };
-                Ok((idx, Arc::new(buf)))
-            })
-            .collect();
+        let decompressed: Result<Vec<(usize, Arc<Vec<u8>>)>, KaiError> =
+            if self.max_threads <= 1 || missing.len() <= 2 {
+                TLS_DECOMPRESSOR.with(|cell| {
+                    let mut decomp = cell.borrow_mut();
+                    missing
+                        .iter()
+                        .map(|&idx| {
+                            let cstart = self.entries[idx].cstart as usize;
+                            let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
+                            let buf = if ulen == 0 {
+                                Vec::new()
+                            } else {
+                                decompress_bgzf_block(&mut decomp, &self.mmap, cstart, clen, ulen)?
+                            };
+                            Ok((idx, Arc::new(buf)))
+                        })
+                        .collect()
+                })
+            } else {
+                run_bounded(self.max_threads, missing.len(), || {
+                    missing
+                        .par_iter()
+                        .map(|&idx| {
+                            let cstart = self.entries[idx].cstart as usize;
+                            let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
+                            let buf = if ulen == 0 {
+                                Vec::new()
+                            } else {
+                                TLS_DECOMPRESSOR.with(|cell| {
+                                    let mut decomp = cell.borrow_mut();
+                                    decompress_bgzf_block(&mut decomp, &self.mmap, cstart, clen, ulen)
+                                })?
+                            };
+                            Ok((idx, Arc::new(buf)))
+                        })
+                        .collect()
+                })
+            };
 
         let items = decompressed?;
         let mut guard = self.cache.lock().unwrap();
@@ -746,19 +823,50 @@ impl BgzfReaderCore {
             }
         }
         if !missing.is_empty() {
-            let decompressed: Result<Vec<(usize, Arc<Vec<u8>>)>, KaiError> = missing
-                .par_iter()
-                .map_init(Decompressor::new, |decomp, &idx| {
-                    let cstart = self.entries[idx].cstart as usize;
-                    let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
-                    let buf = if ulen == 0 {
-                        Vec::new()
-                    } else {
-                        decompress_bgzf_block(decomp, &self.mmap, cstart, clen, ulen)?
-                    };
-                    Ok((idx, Arc::new(buf)))
-                })
-                .collect();
+            let decompressed: Result<Vec<(usize, Arc<Vec<u8>>)>, KaiError> =
+                if self.max_threads <= 1 || missing.len() <= 2 {
+                    TLS_DECOMPRESSOR.with(|cell| {
+                        let mut decomp = cell.borrow_mut();
+                        missing
+                            .iter()
+                            .map(|&idx| {
+                                let cstart = self.entries[idx].cstart as usize;
+                                let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
+                                let buf = if ulen == 0 {
+                                    Vec::new()
+                                } else {
+                                    decompress_bgzf_block(&mut decomp, &self.mmap, cstart, clen, ulen)?
+                                };
+                                Ok((idx, Arc::new(buf)))
+                            })
+                            .collect()
+                    })
+                } else {
+                    run_bounded(self.max_threads, missing.len(), || {
+                        missing
+                            .par_iter()
+                            .map(|&idx| {
+                                let cstart = self.entries[idx].cstart as usize;
+                                let (clen, ulen) = parse_bgzf_block_at(&self.mmap, cstart)?;
+                                let buf = if ulen == 0 {
+                                    Vec::new()
+                                } else {
+                                    TLS_DECOMPRESSOR.with(|cell| {
+                                        let mut decomp = cell.borrow_mut();
+                                        decompress_bgzf_block(
+                                            &mut decomp,
+                                            &self.mmap,
+                                            cstart,
+                                            clen,
+                                            ulen,
+                                        )
+                                    })?
+                                };
+                                Ok((idx, Arc::new(buf)))
+                            })
+                            .collect()
+                    })
+                };
             let items = decompressed?;
             let mut guard = self.cache.lock().unwrap();
             for (idx, arc) in items {
@@ -831,7 +939,8 @@ mod tests {
         bgzf_bytes.extend_from_slice(&make_bgzf_block(b"")); // EOF marker
         std::fs::write(&fa_gz, &bgzf_bytes).unwrap();
 
-        let (recs, blocks) = build_bgzf_indices(&fa_gz, Some(&fai), Some(&gzi), 1024 * 1024).unwrap();
+        let (recs, blocks) =
+            build_bgzf_indices(&fa_gz, Some(&fai), Some(&gzi), 1024 * 1024, Some(16), 2).unwrap();
         let recs = recs.unwrap();
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].name, "chr1");
@@ -844,7 +953,7 @@ mod tests {
         // (htslib-compatible .gzi omits empty intermediate blocks, so 2 non-empty blocks remain)
         let gzi_entries = read_gzi_file(&gzi).unwrap();
         assert_eq!(gzi_entries.len(), 2);
-        let reader = BgzfReaderCore::open(&fa_gz, gzi_entries, 128 * 1024).unwrap();
+        let reader = BgzfReaderCore::open(&fa_gz, gzi_entries, 128 * 1024, 2).unwrap();
 
         let mut buf = Vec::new();
         reader.read_uncompressed_into(64990, 30, &mut buf).unwrap();

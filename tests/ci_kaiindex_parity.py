@@ -113,7 +113,11 @@ def main() -> int:
              pyfaidx.Fasta(str(fa_py), as_raw=True) as pf_plain:
             batch_plain = kf_plain.fetch_many(regions)
             batch_bgzf = kf_bgzf.fetch_many(regions)
+            iter_plain = list(kf_plain.iter_fetch_many(regions))
+            iter_bgzf = list(kf_bgzf.iter_fetch_many(regions))
             assert batch_plain == batch_bgzf, "Plain vs BGZF fetch_many mismatch!"
+            assert iter_plain == batch_plain, "Plain iter_fetch_many mismatch!"
+            assert iter_bgzf == batch_bgzf, "BGZF iter_fetch_many mismatch!"
             diffs = 0
             for (c, s, e), got in zip(regions, batch_plain):
                 if got != pf_plain[c][s:e]:

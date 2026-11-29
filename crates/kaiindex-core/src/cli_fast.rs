@@ -1,15 +1,20 @@
-//! Fast streaming Rust CLI extractor for BED and UCSC regions.
+//! True streaming O(1)-RAM Rust CLI extractor for BED and UCSC regions.
 //!
-//! Matches upstream `pyfaidx` `faidx` CLI formatting, header coordinates, transforms,
-//! warnings, and error behavior while avoiding per-region Python overhead and file reopens.
+//! Streams BED/UCSC regions in bounded chunks (`chunk_size`, e.g. 256 in low-RAM mode or
+//! 512 normally), reuses a single sequence byte buffer across regions with zero per-region
+//! `String` allocations, and matches upstream `pyfaidx` `faidx` CLI formatting, warnings,
+//! transforms, and error behavior byte-for-byte.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use crate::fai::KaiError;
+use crate::fai::{FaiRecord, KaiError};
 use crate::reader::IndexedFastaCore;
+
+const STREAM_IO_BUF_BYTES: usize = 64 * 1024; // 64 KiB reader/writer buffers
+const MAX_RETAINED_SEQ_BUF: usize = 2 * 1024 * 1024; // shrink scratch if > 2 MiB outlier
 
 #[derive(Debug, Clone)]
 pub struct ParsedRegion {
@@ -142,6 +147,7 @@ pub struct CliExtractOptions {
     pub transform: Option<String>,
     pub newline: String,
     pub no_output: bool,
+    pub chunk_size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +156,45 @@ pub struct CliExtractResult {
     pub warnings: Vec<String>,
 }
 
+struct PlannedItem {
+    rec: FaiRecord,
+    had_coords: bool,
+    fetch_start0: i64,
+    fetch_end0: i64,
+    auto_rc: bool,
+}
+
+enum Sink {
+    File(BufWriter<File>),
+    Stdout(BufWriter<io::Stdout>),
+    Mem(Vec<u8>),
+}
+
+impl Sink {
+    fn as_writer(&mut self) -> &mut dyn Write {
+        match self {
+            Sink::File(w) => w,
+            Sink::Stdout(w) => w,
+            Sink::Mem(v) => v,
+        }
+    }
+
+    fn finish(self) -> Result<Option<Vec<u8>>, KaiError> {
+        match self {
+            Sink::File(mut w) => {
+                w.flush().map_err(|e| KaiError::Io(e.to_string()))?;
+                Ok(None)
+            }
+            Sink::Stdout(mut w) => {
+                w.flush().map_err(|e| KaiError::Io(e.to_string()))?;
+                Ok(None)
+            }
+            Sink::Mem(v) => Ok(Some(v)),
+        }
+    }
+}
+
+#[inline]
 fn write_wrapped(
     writer: &mut dyn Write,
     seq: &[u8],
@@ -171,8 +216,248 @@ fn write_wrapped(
     Ok(())
 }
 
-/// Extract BED or UCSC regions using `IndexedFastaCore` and stream formatted output
-/// to `out_path`, directly to OS stdout, or into an in-memory `Vec<u8>`.
+/// Plan a single parsed region and push it into `chunk` (or append a warning if missing).
+fn plan_region(
+    core: &IndexedFastaCore,
+    reg: ParsedRegion,
+    is_bed: bool,
+    opts: &CliExtractOptions,
+    warnings: &mut Vec<String>,
+    chunk: &mut Vec<PlannedItem>,
+) {
+    let mut fetch_start = reg.start;
+    let mut fetch_end = reg.end;
+    let mut auto_rc = false;
+    if opts.auto_strand && !is_bed {
+        if let (Some(s), Some(e)) = (reg.start, reg.end) {
+            if s >= e {
+                fetch_start = Some(e - 1);
+                fetch_end = Some(s + 1);
+                auto_rc = true;
+            }
+        }
+    }
+
+    let rec_opt = core.record_snapshot(&reg.name);
+    if let Some((min_sz, max_sz)) = opts.size_range {
+        let seq_len: i64 = match (fetch_start, fetch_end) {
+            (Some(s), Some(e)) => e - s,
+            _ => match &rec_opt {
+                Some(rec) => rec.rlen as i64,
+                None => {
+                    warnings.push(format!("warning: {} not found in file\n", reg.name));
+                    return;
+                }
+            },
+        };
+        if seq_len < (min_sz as i64) || seq_len > (max_sz as i64) {
+            return;
+        }
+    }
+
+    let Some(rec) = rec_opt else {
+        warnings.push(format!("warning: {} not found in file\n", reg.name));
+        return;
+    };
+
+    let had_coords = reg.start.is_some() && reg.end.is_some();
+    let s0 = fetch_start.unwrap_or(0);
+    let e0 = fetch_end.unwrap_or(rec.rlen as i64);
+
+    chunk.push(PlannedItem {
+        rec,
+        had_coords,
+        fetch_start0: s0,
+        fetch_end0: e0,
+        auto_rc,
+    });
+}
+
+/// Process and stream one bounded chunk (`<= opts.chunk_size`) straight to `sink`,
+/// reusing `seq_buf` and `scratch_buf` without allocating per-region `String`s.
+#[allow(clippy::too_many_arguments)]
+fn flush_chunk(
+    core: &IndexedFastaCore,
+    chunk: &mut Vec<PlannedItem>,
+    opts: &CliExtractOptions,
+    sink: &mut Sink,
+    header_written: &mut bool,
+    long_name_cache: &mut HashMap<String, String>,
+    seq_buf: &mut Vec<u8>,
+    scratch_buf: &mut Vec<u8>,
+    bgzf_prefetch_buf: &mut Vec<(FaiRecord, i64, i64)>,
+) -> Result<(), KaiError> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    if opts.no_output && opts.transform.is_some() {
+        chunk.clear();
+        return Ok(());
+    }
+
+    // Transforms that do NOT need sequence bytes (`bed` and `chromsizes`)
+    if let Some(ref tf) = opts.transform {
+        if tf == "bed" || tf == "chromsizes" {
+            let w = sink.as_writer();
+            for item in chunk.drain(..) {
+                if !item.had_coords {
+                    if tf == "bed" {
+                        writeln!(w, "{}\t0\t{}", item.rec.name, item.rec.rlen)
+                            .map_err(|e| KaiError::Io(e.to_string()))?;
+                    } else {
+                        writeln!(w, "{}\t{}", item.rec.name, item.rec.rlen)
+                            .map_err(|e| KaiError::Io(e.to_string()))?;
+                    }
+                } else {
+                    let rlen = item.rec.rlen as i64;
+                    let s = item.fetch_start0.clamp(0, rlen);
+                    let e = item.fetch_end0.clamp(s, rlen);
+                    if tf == "bed" {
+                        writeln!(w, "{}\t{}\t{}", item.rec.name, s, e)
+                            .map_err(|e| KaiError::Io(e.to_string()))?;
+                    } else {
+                        writeln!(w, "{}\t{}", item.rec.name, e - s)
+                            .map_err(|e| KaiError::Io(e.to_string()))?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // On BGZF, prefetch unique blocks needed by this bounded chunk in parallel (bounded threads
+    // and strictly bounded by `cache_bytes`). On plain mmap, zero threads are touched!
+    if core.is_bgzf {
+        bgzf_prefetch_buf.clear();
+        for item in chunk.iter() {
+            bgzf_prefetch_buf.push((item.rec.clone(), item.fetch_start0, item.fetch_end0));
+        }
+        core.prefetch_bgzf_chunk(bgzf_prefetch_buf)?;
+        bgzf_prefetch_buf.clear();
+    }
+
+    let newline_bytes = opts.newline.as_bytes();
+    let w = sink.as_writer();
+
+    for item in chunk.drain(..) {
+        let eff_rev = item.auto_rc ^ opts.reverse;
+        let eff_comp = item.auto_rc ^ opts.complement;
+
+        core.fetch_one_record_into(
+            &item.rec,
+            item.fetch_start0 + 1,
+            item.fetch_end0,
+            opts.strict_bounds,
+            opts.default_seq,
+            false,
+            eff_rev,
+            eff_comp,
+            seq_buf,
+            scratch_buf,
+        )
+        .map_err(|e| match e {
+            KaiError::Fetch(msg) => KaiError::Fetch(format!("{} Try setting --lazy.\n", msg)),
+            other => other,
+        })?;
+
+        if opts.no_output {
+            continue;
+        }
+
+        let mut seq_start = item.fetch_start0 + 1;
+        let mut seq_end = item.fetch_start0 + (seq_buf.len() as i64);
+        if eff_rev {
+            std::mem::swap(&mut seq_start, &mut seq_end);
+        }
+
+        if let Some(ref tf) = opts.transform {
+            if tf == "nucleotide" {
+                if !*header_written {
+                    w.write_all(b"name\tstart\tend\tA\tT\tC\tG\tN\tothers\n")
+                        .map_err(|e| KaiError::Io(e.to_string()))?;
+                    *header_written = true;
+                }
+                let (mut a, mut t, mut c, mut g, mut n) = (0usize, 0usize, 0usize, 0usize, 0usize);
+                let mut others: BTreeMap<char, usize> = BTreeMap::new();
+                for &b in seq_buf.iter() {
+                    match b.to_ascii_uppercase() {
+                        b'A' => a += 1,
+                        b'T' => t += 1,
+                        b'C' => c += 1,
+                        b'G' => g += 1,
+                        b'N' => n += 1,
+                        other => *others.entry(other as char).or_insert(0) += 1,
+                    }
+                }
+                if others.is_empty() {
+                    writeln!(
+                        w,
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0",
+                        item.rec.name, seq_start, seq_end, a, t, c, g, n
+                    )
+                    .map_err(|e| KaiError::Io(e.to_string()))?;
+                } else {
+                    let others_str = others
+                        .iter()
+                        .map(|(k, v)| format!("{}:{}", k, v))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    writeln!(
+                        w,
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        item.rec.name, seq_start, seq_end, a, t, c, g, n, others_str
+                    )
+                    .map_err(|e| KaiError::Io(e.to_string()))?;
+                }
+            } else if tf == "transposed" {
+                write!(w, "{}\t{}\t{}\t", item.rec.name, seq_start, seq_end)
+                    .map_err(|e| KaiError::Io(e.to_string()))?;
+                w.write_all(seq_buf)
+                    .map_err(|e| KaiError::Io(e.to_string()))?;
+                w.write_all(b"\n")
+                    .map_err(|e| KaiError::Io(e.to_string()))?;
+            }
+        } else {
+            if !opts.no_names {
+                if opts.long_names {
+                    let ln = if let Some(cached) = long_name_cache.get(&item.rec.name) {
+                        cached.as_str()
+                    } else {
+                        let val = core.get_long_name(&item.rec.name)?;
+                        long_name_cache.insert(item.rec.name.clone(), val);
+                        long_name_cache.get(&item.rec.name).unwrap().as_str()
+                    };
+                    writeln!(w, ">{}", ln).map_err(|e| KaiError::Io(e.to_string()))?;
+                } else if item.had_coords && !opts.no_coords {
+                    if eff_comp {
+                        writeln!(w, ">{}:{}-{} (complement)", item.rec.name, seq_start, seq_end)
+                            .map_err(|e| KaiError::Io(e.to_string()))?;
+                    } else {
+                        writeln!(w, ">{}:{}-{}", item.rec.name, seq_start, seq_end)
+                            .map_err(|e| KaiError::Io(e.to_string()))?;
+                    }
+                } else {
+                    writeln!(w, ">{}", item.rec.name).map_err(|e| KaiError::Io(e.to_string()))?;
+                }
+            }
+            let wrap_len = opts.line_len_override.unwrap_or(item.rec.lenc as usize);
+            write_wrapped(w, seq_buf, wrap_len, newline_bytes)
+                .map_err(|e| KaiError::Io(e.to_string()))?;
+        }
+    }
+
+    if seq_buf.capacity() > MAX_RETAINED_SEQ_BUF {
+        seq_buf.clear();
+        seq_buf.shrink_to(64 * 1024);
+    }
+    if scratch_buf.capacity() > MAX_RETAINED_SEQ_BUF {
+        scratch_buf.clear();
+        scratch_buf.shrink_to(64 * 1024);
+    }
+    Ok(())
+}
+
+/// Stream BED or UCSC regions through `IndexedFastaCore` in O(1)-RAM bounded chunks.
 pub fn cli_extract(
     core: &IndexedFastaCore,
     bed_path: Option<&Path>,
@@ -181,347 +466,137 @@ pub fn cli_extract(
     write_to_stdout_fd: bool,
     opts: &CliExtractOptions,
 ) -> Result<CliExtractResult, KaiError> {
-    let is_bed = bed_path.is_some();
-
-    // Step 1: Collect parsed regions (validates BED upfront even when --no-output is set).
-    let parsed_regions: Vec<ParsedRegion> = if let Some(bp) = bed_path {
-        let f = File::open(bp).map_err(|e| {
-            KaiError::Io(format!("Cannot open BED file {}: {}", bp.display(), e))
-        })?;
-        let reader = BufReader::with_capacity(256 * 1024, f);
-        let mut list = Vec::new();
-        for line_res in reader.lines() {
-            let line = line_res.map_err(|e| KaiError::Io(e.to_string()))?;
-            if let Some(reg) = parse_bed_line(&line)? {
-                list.push(reg);
-            }
-        }
-        list
-    } else if let Some(regs) = regions {
-        if regs.is_empty() {
-            core.all_records()
-                .into_iter()
-                .map(|r| ParsedRegion {
-                    name: r.name,
-                    start: None,
-                    end: None,
-                })
-                .collect()
-        } else {
-            regs.iter().map(|r| parse_ucsc_region(r)).collect()
-        }
-    } else {
-        core.all_records()
-            .into_iter()
-            .map(|r| ParsedRegion {
-                name: r.name,
-                start: None,
-                end: None,
-            })
-            .collect()
-    };
-
-    if opts.no_output && opts.transform.is_some() {
-        return Ok(CliExtractResult {
-            output_bytes: if out_path.is_none() && !write_to_stdout_fd {
-                Some(Vec::new())
-            } else {
-                None
-            },
-            warnings: Vec::new(),
-        });
-    }
-
-    // Open output sink
-    enum Sink {
-        File(BufWriter<File>),
-        Stdout(BufWriter<io::Stdout>),
-        Mem(Vec<u8>),
-    }
-
-    impl Sink {
-        fn as_writer(&mut self) -> &mut dyn Write {
-            match self {
-                Sink::File(w) => w,
-                Sink::Stdout(w) => w,
-                Sink::Mem(v) => v,
-            }
-        }
-
-        fn finish(self) -> Result<Option<Vec<u8>>, KaiError> {
-            match self {
-                Sink::File(mut w) => {
-                    w.flush().map_err(|e| KaiError::Io(e.to_string()))?;
-                    Ok(None)
-                }
-                Sink::Stdout(mut w) => {
-                    w.flush().map_err(|e| KaiError::Io(e.to_string()))?;
-                    Ok(None)
-                }
-                Sink::Mem(v) => Ok(Some(v)),
-            }
-        }
-    }
+    let chunk_cap = opts.chunk_size.clamp(16, 4096);
 
     let mut sink = if let Some(op) = out_path {
         let f = File::create(op).map_err(|e| {
             KaiError::Io(format!("Cannot create output file {}: {}", op.display(), e))
         })?;
-        Sink::File(BufWriter::with_capacity(256 * 1024, f))
+        Sink::File(BufWriter::with_capacity(STREAM_IO_BUF_BYTES, f))
     } else if write_to_stdout_fd {
-        Sink::Stdout(BufWriter::with_capacity(256 * 1024, io::stdout()))
+        Sink::Stdout(BufWriter::with_capacity(STREAM_IO_BUF_BYTES, io::stdout()))
     } else {
-        Sink::Mem(Vec::with_capacity(64 * 1024))
+        Sink::Mem(Vec::with_capacity(16 * 1024))
     };
 
     let mut warnings = Vec::new();
-    let newline_bytes = opts.newline.as_bytes();
     let mut header_written = false;
+    let mut long_name_cache: HashMap<String, String> = HashMap::new();
+    let mut chunk: Vec<PlannedItem> = Vec::with_capacity(chunk_cap);
+    let mut seq_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut scratch_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut bgzf_prefetch_buf: Vec<(FaiRecord, i64, i64)> = Vec::new();
 
-    // Resolve each region into a planned extraction item so we can batch-fetch sequences!
-    struct PlannedItem {
-        name: String,
-        had_coords: bool,
-        fetch_start0: i64,
-        fetch_end0: i64,
-        rlen: u64,
-        lenc: usize,
-        auto_rc: bool,
-    }
+    if let Some(bp) = bed_path {
+        let f = File::open(bp).map_err(|e| {
+            KaiError::Io(format!("Cannot open BED file {}: {}", bp.display(), e))
+        })?;
+        let mut reader = BufReader::with_capacity(STREAM_IO_BUF_BYTES, f);
+        let mut line = String::with_capacity(256);
 
-    let mut planned: Vec<PlannedItem> = Vec::with_capacity(parsed_regions.len());
-
-    for reg in parsed_regions {
-        let mut fetch_start = reg.start;
-        let mut fetch_end = reg.end;
-        let mut auto_rc = false;
-        if opts.auto_strand && !is_bed {
-            if let (Some(s), Some(e)) = (reg.start, reg.end) {
-                if s >= e {
-                    fetch_start = Some(e - 1);
-                    fetch_end = Some(s + 1);
-                    auto_rc = true;
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| KaiError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if let Some(reg) = parse_bed_line(&line)? {
+                plan_region(core, reg, true, opts, &mut warnings, &mut chunk);
+                if chunk.len() >= chunk_cap {
+                    flush_chunk(
+                        core,
+                        &mut chunk,
+                        opts,
+                        &mut sink,
+                        &mut header_written,
+                        &mut long_name_cache,
+                        &mut seq_buf,
+                        &mut scratch_buf,
+                        &mut bgzf_prefetch_buf,
+                    )?;
                 }
             }
         }
-
-        let rec_opt = core.record_snapshot(&reg.name);
-        if let Some((min_sz, max_sz)) = opts.size_range {
-            let seq_len: i64 = match (fetch_start, fetch_end) {
-                (Some(s), Some(e)) => e - s,
-                _ => match &rec_opt {
-                    Some(rec) => rec.rlen as i64,
-                    None => {
-                        warnings.push(format!("warning: {} not found in file\n", reg.name));
-                        continue;
-                    }
-                },
-            };
-            if seq_len < (min_sz as i64) || seq_len > (max_sz as i64) {
-                continue;
-            }
-        }
-
-        let Some(rec) = rec_opt else {
-            warnings.push(format!("warning: {} not found in file\n", reg.name));
-            continue;
-        };
-
-        let had_coords = reg.start.is_some() && reg.end.is_some();
-        let s0 = fetch_start.unwrap_or(0);
-        let e0 = fetch_end.unwrap_or(rec.rlen as i64);
-
-        planned.push(PlannedItem {
-            name: reg.name,
-            had_coords,
-            fetch_start0: s0,
-            fetch_end0: e0,
-            rlen: rec.rlen,
-            lenc: rec.lenc as usize,
-            auto_rc,
-        });
-    }
-
-    // Transforms that do NOT need sequence bytes (`bed` and `chromsizes`)
-    if let Some(ref tf) = opts.transform {
-        if tf == "bed" || tf == "chromsizes" {
-            let w = sink.as_writer();
-            for item in &planned {
-                if !item.had_coords {
-                    if tf == "bed" {
-                        writeln!(w, "{}\t0\t{}", item.name, item.rlen)
-                            .map_err(|e| KaiError::Io(e.to_string()))?;
-                    } else {
-                        writeln!(w, "{}\t{}", item.name, item.rlen)
-                            .map_err(|e| KaiError::Io(e.to_string()))?;
-                    }
-                } else {
-                    let rlen = item.rlen as i64;
-                    let s = item.fetch_start0.clamp(0, rlen);
-                    let e = item.fetch_end0.clamp(s, rlen);
-                    if tf == "bed" {
-                        writeln!(w, "{}\t{}\t{}", item.name, s, e)
-                            .map_err(|e| KaiError::Io(e.to_string()))?;
-                    } else {
-                        writeln!(w, "{}\t{}", item.name, e - s)
-                            .map_err(|e| KaiError::Io(e.to_string()))?;
-                    }
+    } else if let Some(regs) = regions {
+        if regs.is_empty() {
+            for rec in core.all_records() {
+                let reg = ParsedRegion {
+                    name: rec.name,
+                    start: None,
+                    end: None,
+                };
+                plan_region(core, reg, false, opts, &mut warnings, &mut chunk);
+                if chunk.len() >= chunk_cap {
+                    flush_chunk(
+                        core,
+                        &mut chunk,
+                        opts,
+                        &mut sink,
+                        &mut header_written,
+                        &mut long_name_cache,
+                        &mut seq_buf,
+                        &mut scratch_buf,
+                        &mut bgzf_prefetch_buf,
+                    )?;
                 }
             }
-            let out_bytes = sink.finish()?;
-            return Ok(CliExtractResult {
-                output_bytes: out_bytes,
-                warnings,
-            });
-        }
-    }
-
-    // Batch-extract sequences in bounded chunks (4,096 regions per chunk) so both
-    // plain mmap and BGZF run multi-core in parallel with strictly bounded RAM.
-    const CHUNK_SIZE: usize = 4096;
-    let mut long_name_cache: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-
-    for chunk in planned.chunks(CHUNK_SIZE) {
-        // Check if every item in this chunk shares the same rev/comp flags (always true
-        // when auto_strand is false, or when none/all items are flipped).
-        let uniform_auto_rc = chunk.iter().all(|it| it.auto_rc == chunk[0].auto_rc);
-        let sequences: Vec<String> = if uniform_auto_rc {
-            let eff_rev = chunk[0].auto_rc ^ opts.reverse;
-            let eff_comp = chunk[0].auto_rc ^ opts.complement;
-            let queries: Vec<(String, i64, i64)> = chunk
-                .iter()
-                .map(|it| (it.name.clone(), it.fetch_start0, it.fetch_end0))
-                .collect();
-            core.fetch_many(
-                &queries,
-                false,
-                opts.strict_bounds,
-                opts.default_seq,
-                false,
-                eff_rev,
-                eff_comp,
-            )
-            .map_err(|e| match e {
-                KaiError::Fetch(msg) => KaiError::Fetch(format!("{} Try setting --lazy.\n", msg)),
-                other => other,
-            })?
         } else {
-            let mut seqs = Vec::with_capacity(chunk.len());
-            for it in chunk {
-                let eff_rev = it.auto_rc ^ opts.reverse;
-                let eff_comp = it.auto_rc ^ opts.complement;
-                let (bytes, _) = core
-                    .fetch_one(
-                        &it.name,
-                        it.fetch_start0 + 1,
-                        it.fetch_end0,
-                        opts.strict_bounds,
-                        opts.default_seq,
-                        false,
-                        eff_rev,
-                        eff_comp,
-                    )
-                    .map_err(|e| match e {
-                        KaiError::Fetch(msg) => {
-                            KaiError::Fetch(format!("{} Try setting --lazy.\n", msg))
-                        }
-                        other => other,
-                    })?;
-                seqs.push(
-                    String::from_utf8(bytes)
-                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-                );
+            for raw_reg in regs {
+                let reg = parse_ucsc_region(raw_reg);
+                plan_region(core, reg, false, opts, &mut warnings, &mut chunk);
+                if chunk.len() >= chunk_cap {
+                    flush_chunk(
+                        core,
+                        &mut chunk,
+                        opts,
+                        &mut sink,
+                        &mut header_written,
+                        &mut long_name_cache,
+                        &mut seq_buf,
+                        &mut scratch_buf,
+                        &mut bgzf_prefetch_buf,
+                    )?;
+                }
             }
-            seqs
-        };
-
-        if opts.no_output {
-            continue;
         }
-
-        let w = sink.as_writer();
-        for (item, seq) in chunk.iter().zip(sequences.iter()) {
-            let eff_rev = item.auto_rc ^ opts.reverse;
-            let eff_comp = item.auto_rc ^ opts.complement;
-            let mut seq_start = item.fetch_start0 + 1;
-            let mut seq_end = item.fetch_start0 + (seq.len() as i64);
-            if eff_rev {
-                std::mem::swap(&mut seq_start, &mut seq_end);
-            }
-
-            if let Some(ref tf) = opts.transform {
-                if tf == "nucleotide" {
-                    if !header_written {
-                        w.write_all(b"name\tstart\tend\tA\tT\tC\tG\tN\tothers\n")
-                            .map_err(|e| KaiError::Io(e.to_string()))?;
-                        header_written = true;
-                    }
-                    let (mut a, mut t, mut c, mut g, mut n) = (0usize, 0usize, 0usize, 0usize, 0usize);
-                    let mut others: BTreeMap<char, usize> = BTreeMap::new();
-                    for ch in seq.chars() {
-                        match ch.to_ascii_uppercase() {
-                            'A' => a += 1,
-                            'T' => t += 1,
-                            'C' => c += 1,
-                            'G' => g += 1,
-                            'N' => n += 1,
-                            other => *others.entry(other).or_insert(0) += 1,
-                        }
-                    }
-                    if others.is_empty() {
-                        writeln!(
-                            w,
-                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0",
-                            item.name, seq_start, seq_end, a, t, c, g, n
-                        )
-                        .map_err(|e| KaiError::Io(e.to_string()))?;
-                    } else {
-                        let others_str = others
-                            .iter()
-                            .map(|(k, v)| format!("{}:{}", k, v))
-                            .collect::<Vec<_>>()
-                            .join("|");
-                        writeln!(
-                            w,
-                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                            item.name, seq_start, seq_end, a, t, c, g, n, others_str
-                        )
-                        .map_err(|e| KaiError::Io(e.to_string()))?;
-                    }
-                } else if tf == "transposed" {
-                    writeln!(w, "{}\t{}\t{}\t{}", item.name, seq_start, seq_end, seq)
-                        .map_err(|e| KaiError::Io(e.to_string()))?;
-                }
-            } else {
-                if !opts.no_names {
-                    if opts.long_names {
-                        let ln = if let Some(cached) = long_name_cache.get(&item.name) {
-                            cached.as_str()
-                        } else {
-                            let val = core.get_long_name(&item.name)?;
-                            long_name_cache.insert(item.name.clone(), val);
-                            long_name_cache.get(&item.name).unwrap().as_str()
-                        };
-                        writeln!(w, ">{}", ln).map_err(|e| KaiError::Io(e.to_string()))?;
-                    } else if item.had_coords && !opts.no_coords {
-                        if eff_comp {
-                            writeln!(w, ">{}:{}-{} (complement)", item.name, seq_start, seq_end)
-                                .map_err(|e| KaiError::Io(e.to_string()))?;
-                        } else {
-                            writeln!(w, ">{}:{}-{}", item.name, seq_start, seq_end)
-                                .map_err(|e| KaiError::Io(e.to_string()))?;
-                        }
-                    } else {
-                        writeln!(w, ">{}", item.name).map_err(|e| KaiError::Io(e.to_string()))?;
-                    }
-                }
-                let wrap_len = opts.line_len_override.unwrap_or(item.lenc);
-                write_wrapped(w, seq.as_bytes(), wrap_len, newline_bytes)
-                    .map_err(|e| KaiError::Io(e.to_string()))?;
+    } else {
+        for rec in core.all_records() {
+            let reg = ParsedRegion {
+                name: rec.name,
+                start: None,
+                end: None,
+            };
+            plan_region(core, reg, false, opts, &mut warnings, &mut chunk);
+            if chunk.len() >= chunk_cap {
+                flush_chunk(
+                    core,
+                    &mut chunk,
+                    opts,
+                    &mut sink,
+                    &mut header_written,
+                    &mut long_name_cache,
+                    &mut seq_buf,
+                    &mut scratch_buf,
+                    &mut bgzf_prefetch_buf,
+                )?;
             }
         }
     }
+
+    // Flush final partial chunk
+    flush_chunk(
+        core,
+        &mut chunk,
+        opts,
+        &mut sink,
+        &mut header_written,
+        &mut long_name_cache,
+        &mut seq_buf,
+        &mut scratch_buf,
+        &mut bgzf_prefetch_buf,
+    )?;
 
     let out_bytes = sink.finish()?;
     Ok(CliExtractResult {
@@ -560,7 +635,7 @@ mod tests {
         std::fs::write(&bed, b"chr1\t0\t4\nchr1\t6\t12\n").unwrap();
 
         let recs = build_plain_fai(&fa, None).unwrap();
-        let core = IndexedFastaCore::open_plain(&fa, recs, None).unwrap();
+        let core = IndexedFastaCore::open_plain(&fa, recs, None, 2).unwrap();
 
         let opts = CliExtractOptions {
             complement: true,
@@ -576,6 +651,7 @@ mod tests {
             transform: None,
             newline: "\n".to_string(),
             no_output: false,
+            chunk_size: 256,
         };
         let res = cli_extract(&core, Some(&bed), None, None, false, &opts).unwrap();
         let text = String::from_utf8(res.output_bytes.unwrap()).unwrap();
@@ -594,7 +670,7 @@ mod tests {
         let fa = dir.join("ref.fa");
         std::fs::write(&fa, b">test desc\nACGTAACG\n>small\nAT\n").unwrap();
         let recs = build_plain_fai(&fa, None).unwrap();
-        let core = IndexedFastaCore::open_plain(&fa, recs, None).unwrap();
+        let core = IndexedFastaCore::open_plain(&fa, recs, None, 2).unwrap();
 
         let opts_nuc = CliExtractOptions {
             complement: false,
@@ -610,6 +686,7 @@ mod tests {
             transform: Some("nucleotide".to_string()),
             newline: "\n".to_string(),
             no_output: false,
+            chunk_size: 256,
         };
         let res = cli_extract(&core, None, Some(&["test:7-2".to_string()]), None, false, &opts_nuc).unwrap();
         let out = String::from_utf8(res.output_bytes.unwrap()).unwrap();
@@ -627,6 +704,44 @@ mod tests {
         let res2 = cli_extract(&core, None, None, None, false, &opts_sz).unwrap();
         assert_eq!(String::from_utf8(res2.output_bytes.unwrap()).unwrap(), "test\t8\n");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_streaming_small_chunk_many_rows() {
+        let dir = std::env::temp_dir().join(format!("kaiindex_cli_stream_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fa = dir.join("ref.fa");
+        let bed = dir.join("many.bed");
+        std::fs::write(&fa, b">chr1\nACGTACGTACGTACGT\nTTGGCCAATTGGCCAA\n").unwrap();
+        let mut bed_txt = String::new();
+        for i in 0..1000 {
+            let s = i % 16;
+            bed_txt.push_str(&format!("chr1\t{}\t{}\n", s, s + 8));
+        }
+        std::fs::write(&bed, bed_txt).unwrap();
+        let recs = build_plain_fai(&fa, None).unwrap();
+        let core = IndexedFastaCore::open_plain(&fa, recs, None, 2).unwrap();
+
+        let opts = CliExtractOptions {
+            complement: false,
+            reverse: false,
+            auto_strand: false,
+            size_range: None,
+            no_names: true,
+            long_names: false,
+            no_coords: false,
+            line_len_override: None,
+            strict_bounds: true,
+            default_seq: None,
+            transform: None,
+            newline: "\n".to_string(),
+            no_output: false,
+            chunk_size: 32, // force 32+ streaming chunk flushes
+        };
+        let res = cli_extract(&core, Some(&bed), None, None, false, &opts).unwrap();
+        let out = String::from_utf8(res.output_bytes.unwrap()).unwrap();
+        assert_eq!(out.lines().count(), 1000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

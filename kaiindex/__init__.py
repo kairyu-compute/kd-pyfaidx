@@ -40,9 +40,9 @@ from ._bgzf_py import PyBgzfReader, scan_bgzf_blocks_py
 try:
     __version__ = _pkg_version("kaiindex")
 except PackageNotFoundError:
-    __version__ = "0.1.0rc1"
+    __version__ = "0.1.0rc2"
 
-DEFAULT_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB
+DEFAULT_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB high-tier API default (RAM-aware policy overrides on low/moderate hosts)
 
 dna_bases = re.compile(r"([ACTGNactgnYRWSKMDVHBXyrwskmdvhbx]+)")
 
@@ -64,6 +64,146 @@ def _use_rust() -> bool:
     return _rust_core is not None and not _force_python_enabled()
 
 
+def _detect_host_memory_python() -> tuple[int, int, int | None]:
+    """Pure-Python fallback host/cgroup memory detector when Rust core is disabled."""
+    gib = 1024 ** 3
+    total = 8 * gib
+    avail = 2 * gib
+    cg_limit = None
+    if os.path.exists("/proc/meminfo"):
+        try:
+            mem = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        mem[parts[0]] = int(parts[1]) * 1024
+            if "MemTotal:" in mem:
+                total = mem["MemTotal:"]
+                avail = min(total, mem.get("MemAvailable:", mem.get("MemFree:", total // 2)))
+        except OSError:
+            pass
+        for lim_path, cur_path in (
+            ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+        ):
+            if os.path.exists(lim_path):
+                try:
+                    raw = open(lim_path, "r", encoding="utf-8").read().strip()
+                    if raw.isdigit():
+                        val = int(raw)
+                        if 0 < val < (1 << 60) and val < total:
+                            cg_limit = val if cg_limit is None else min(cg_limit, val)
+                            total = min(total, val)
+                            if os.path.exists(cur_path):
+                                used = int(open(cur_path, "r", encoding="utf-8").read().strip())
+                                avail = min(avail, max(0, val - used), total)
+                            else:
+                                avail = min(avail, total)
+                except (OSError, ValueError):
+                    pass
+    elif hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_sz > 0:
+                total = pages * page_sz
+                avail = total // 2
+        except (ValueError, OSError):
+            pass
+    return total, min(avail, total), cg_limit
+
+
+def memory_profile(memory_budget=None, *, for_cli: bool = False) -> dict:
+    """Return the active RAM-aware KaiIndex resource policy.
+
+    Priority order: explicit `memory_budget` > `KAIINDEX_MEMORY_BUDGET` env var >
+    automatic host/cgroup RAM detection.
+    """
+    explicit_bytes = None
+    if memory_budget is not None:
+        explicit_bytes = parse_memory_budget(memory_budget)
+
+    if _use_rust():
+        return dict(_rust_core.memory_profile_native(explicit_bytes, bool(for_cli)))
+
+    # Pure-Python parity computation matching crates/kaiindex-core/src/memory.rs
+    source = "auto"
+    budget = explicit_bytes
+    if budget is not None:
+        source = "explicit"
+    else:
+        env_val = os.environ.get("KAIINDEX_MEMORY_BUDGET", "").strip()
+        if env_val:
+            budget = parse_memory_budget(env_val)
+            source = "env"
+
+    total, avail, cg_limit = _detect_host_memory_python()
+    cpus = max(1, os.cpu_count() or 2)
+    mib = 1024 ** 2
+    gib = 1024 ** 3
+    min_cache = 256 * 1024
+
+    if total <= 8 * gib or avail <= 2 * gib:
+        host_tier = "low"
+    elif total <= 16 * gib or avail <= 6 * gib:
+        host_tier = "moderate"
+    else:
+        host_tier = "high"
+
+    if budget is not None:
+        if budget <= 128 * mib:
+            tier = "low"
+        elif budget <= 512 * mib:
+            tier = "low" if host_tier == "low" else "moderate"
+        else:
+            tier = host_tier
+    else:
+        tier = host_tier
+
+    if tier == "low":
+        if budget is not None:
+            api_cache = max(65536, budget) if budget < min_cache else max(min_cache, min(4 * mib, budget // 4))
+        else:
+            api_cache = max(min_cache, min(4 * mib, avail // 8))
+        cli_cache = min(api_cache, 2 * mib)
+        cli_chunk, iter_chunk = 256, 256
+        bgzf_batch = max(4, min(32, api_cache // 65536))
+        max_threads = min(cpus, 2) if (budget is not None and budget <= 4 * mib) else min(cpus, 4)
+    elif tier == "moderate":
+        api_cache = (
+            max(min_cache, min(8 * mib, budget // 4)) if budget is not None else 8 * mib
+        )
+        cli_cache = min(api_cache, 4 * mib)
+        cli_chunk, iter_chunk = 512, 512
+        bgzf_batch = 48
+        max_threads = min(cpus, 6)
+    else:
+        api_cache = (
+            max(min_cache, min(16 * mib, budget // 4)) if budget is not None else 16 * mib
+        )
+        cli_cache = min(api_cache, 4 * mib)
+        cli_chunk, iter_chunk = 512, 1024
+        bgzf_batch = 64
+        max_threads = min(cpus, 8)
+
+    return {
+        "total_bytes": total,
+        "available_bytes": avail,
+        "cgroup_limit_bytes": cg_limit,
+        "tier": tier,
+        "cache_bytes": cli_cache if for_cli else api_cache,
+        "api_cache_bytes": api_cache,
+        "cli_cache_bytes": cli_cache,
+        "cli_chunk_size": cli_chunk,
+        "iter_chunk_size": iter_chunk,
+        "bgzf_index_batch_blocks": bgzf_batch,
+        "max_threads": max_threads,
+        "budget_source": source,
+        "explicit_budget_bytes": budget,
+    }
+
+
 def backend_info() -> dict:
     """Return metadata describing the active KaiIndex execution backend."""
     if _use_rust():
@@ -72,6 +212,7 @@ def backend_info() -> dict:
         meta["forced_python"] = False
         meta["version"] = __version__
         return meta
+    prof = memory_profile()
     return {
         "engine": "python-fallback",
         "abi": "pure-python",
@@ -80,7 +221,10 @@ def backend_info() -> dict:
         "bgzf_engine": "stdlib-zlib",
         "simd_memchr": False,
         "mmap": False,
-        "default_cache_bytes": DEFAULT_CACHE_BYTES,
+        "ram_aware": True,
+        "tier": prof["tier"],
+        "default_cache_bytes": prof["cache_bytes"],
+        "max_threads": prof["max_threads"],
         "active": "python",
         "forced_python": _force_python_enabled(),
         "version": __version__,
@@ -376,12 +520,25 @@ class Faidx(object):
         gzi_indexname=None,
         cache_bytes=None,
         memory_budget=None,
+        _for_cli=False,
     ):
         self._rust = None
         self.file = None
-        self._cache_bytes = parse_memory_budget(
-            cache_bytes if cache_bytes is not None else memory_budget
-        )
+        if cache_bytes is not None:
+            explicit_cache = parse_memory_budget(cache_bytes)
+            prof = memory_profile(
+                memory_budget if memory_budget is not None else explicit_cache,
+                for_cli=_for_cli,
+            )
+            self._cache_bytes = explicit_cache
+        else:
+            prof = memory_profile(memory_budget, for_cli=_for_cli)
+            self._cache_bytes = prof["cli_cache_bytes"] if _for_cli else prof["cache_bytes"]
+        self._memory_policy = prof
+        self._max_threads = prof["max_threads"]
+        self._bgzf_batch_blocks = prof["bgzf_index_batch_blocks"]
+        self._iter_chunk_size = prof["iter_chunk_size"]
+        self._cli_chunk_size = prof["cli_chunk_size"]
 
         if fsspec and isinstance(filename, fsspec.core.OpenFile):
             self.filename = filename.path
@@ -544,6 +701,8 @@ class Faidx(object):
                             self.indexname if need_fai else None,
                             self.gzi_indexname if need_gzi else None,
                             self._cache_bytes,
+                            self._bgzf_batch_blocks,
+                            self._max_threads,
                         )
                     except _rust_core.RustUnsupportedCompressionError as exc:
                         raise UnsupportedCompressionFormat(str(exc)) from exc
@@ -734,11 +893,18 @@ class Faidx(object):
             if self._bgzf:
                 gzi_pairs = [(b.cstart, b.ustart) for b in self.gzi_index]
                 self._rust = _rust_core.RustFaidx.open_bgzf(
-                    self.filename, rust_records, gzi_pairs, self._cache_bytes
+                    self.filename,
+                    rust_records,
+                    gzi_pairs,
+                    self._cache_bytes,
+                    self._max_threads,
                 )
             else:
                 self._rust = _rust_core.RustFaidx.open_plain(
-                    self.filename, rust_records, self._cache_bytes
+                    self.filename,
+                    rust_records,
+                    self._cache_bytes,
+                    self._max_threads,
                 )
         except _rust_core.RustUnsupportedCompressionError as exc:
             raise UnsupportedCompressionFormat(str(exc)) from exc
@@ -848,7 +1014,12 @@ class Faidx(object):
             try:
                 if self._bgzf:
                     _rust_core.build_bgzf_indices_native(
-                        self.filename, self.indexname, None, self._cache_bytes
+                        self.filename,
+                        self.indexname,
+                        None,
+                        self._cache_bytes,
+                        self._bgzf_batch_blocks,
+                        self._max_threads,
                     )
                 else:
                     _rust_core.build_plain_fai_native(self.filename, self.indexname)
@@ -1155,6 +1326,23 @@ class Faidx(object):
             else:
                 out.append(item)
         return out
+
+    def iter_fetch_many(
+        self, regions, *, chunk_size=None, one_based=True, rc=False, as_raw=None
+    ):
+        """Stream extracted sequences in RAM-bounded chunks without holding all results in memory.
+
+        Defaults `chunk_size` to the active RAM-tier size (`256` low / `512` moderate / `1024` high).
+        """
+        eff_chunk = self._iter_chunk_size if chunk_size is None else int(chunk_size)
+        if eff_chunk <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        it = iter(regions)
+        while True:
+            batch = list(islice(it, eff_chunk))
+            if not batch:
+                break
+            yield from self.fetch_many(batch, one_based=one_based, rc=rc, as_raw=as_raw)
 
     def from_file(self, rname, start, end, internals=False):
         assert start == int(start)
@@ -1578,6 +1766,7 @@ class Fasta(object):
         gzi_indexname=None,
         cache_bytes=None,
         memory_budget=None,
+        _for_cli=False,
     ):
         self.mutable = mutable
         self.faidx = Faidx(
@@ -1600,6 +1789,7 @@ class Fasta(object):
             build_index=build_index,
             cache_bytes=cache_bytes,
             memory_budget=memory_budget,
+            _for_cli=_for_cli,
         )
         self.filename = self.faidx.filename
         _record_constructor = MutableFastaRecord if self.mutable else FastaRecord
@@ -1700,6 +1890,18 @@ class Fasta(object):
         slicing and BED intervals). Pass `one_based=True` for 1-based closed `[start, end]`.
         """
         return self.faidx.fetch_many(regions, one_based=one_based, rc=rc, as_raw=as_raw)
+
+    def iter_fetch_many(
+        self, regions, *, chunk_size=None, one_based=False, rc=False, as_raw=None
+    ):
+        """Stream `(chrom, start, end)` extractions in RAM-bounded chunks.
+
+        Defaults `chunk_size` to the active RAM-tier size (`256` low / `512` moderate / `1024` high).
+        By default `one_based=False` (0-based half-open `[start, end)`).
+        """
+        return self.faidx.iter_fetch_many(
+            regions, chunk_size=chunk_size, one_based=one_based, rc=rc, as_raw=as_raw
+        )
 
     def fetch_bed(self, bed_path, *, rc=False, as_raw=None):
         """Batch-fetch all valid regions from a BED file in original order."""
@@ -1866,13 +2068,14 @@ class ChunkedFasta:
             raise ValueError("chunk_size must be > 0")
         if overlap < 0 or overlap >= chunk_size:
             raise ValueError("overlap must satisfy 0 <= overlap < chunk_size")
-        budget = parse_memory_budget(
-            cache_bytes if cache_bytes is not None else memory_budget
-        )
+        budget = memory_profile(memory_budget)["cache_bytes"] if cache_bytes is None else parse_memory_budget(cache_bytes)
         self.chunk_size = int(chunk_size)
         self.overlap = int(overlap)
         fasta_kwargs["as_raw"] = True
-        fasta_kwargs["cache_bytes"] = budget
+        if cache_bytes is not None:
+            fasta_kwargs["cache_bytes"] = budget
+        elif memory_budget is not None:
+            fasta_kwargs["memory_budget"] = memory_budget
         self.fasta = Fasta(filename, **fasta_kwargs)
         self.filename = self.fasta.filename
         self._buf_chrom = None
@@ -2350,6 +2553,7 @@ __all__ = [
     "__version__",
     "DEFAULT_CACHE_BYTES",
     "backend_info",
+    "memory_profile",
     "parse_memory_budget",
     "Fasta",
     "Faidx",
