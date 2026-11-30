@@ -179,3 +179,14 @@ def test_streaming_cli_extract_20k_bed_parity_default_and_low_ram(tmp_path, monk
     assert out_kai_default.read_bytes() == expected_bytes
     assert out_kai_low_plain.read_bytes() == expected_bytes
     assert out_kai_low_bgzf.read_bytes() == expected_bytes
+
+
+def test_cli_invalid_memory_budget_exits_cleanly(capsys):
+    from kaiindex.cli import main as kai_main
+
+    with pytest.raises(SystemExit) as excinfo:
+        kai_main(["--memory-budget", "bogus_xyz", "/nonexistent.fa"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "invalid --memory-budget" in err

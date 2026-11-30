@@ -51,7 +51,7 @@ def test_side_by_side_coexistence_with_stock_pyfaidx(monkeypatch):
     assert Path(kaiindex.__file__).resolve() != Path(pyfaidx.__file__).resolve()
     assert "kaiindex" in Path(kaiindex.__file__).parts
     assert "pyfaidx" in Path(pyfaidx.__file__).parts
-    assert kaiindex.__version__ == "0.1.0rc2"
+    assert kaiindex.__version__ == "0.1.0rc3"
 
     info_rust = backend_info()
     assert info_rust["active"] == "rust"

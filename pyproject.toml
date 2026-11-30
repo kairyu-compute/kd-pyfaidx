@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kaiindex"
-version = "0.1.0rc2"
+version = "0.1.0rc3"
 authors = [
     { name = "Matthew Shirley", email = "mdshw5@gmail.com" },
     { name = "Kairyu Compute contributors" },

@@ -40,7 +40,7 @@ from ._bgzf_py import PyBgzfReader, scan_bgzf_blocks_py
 try:
     __version__ = _pkg_version("kaiindex")
 except PackageNotFoundError:
-    __version__ = "0.1.0rc2"
+    __version__ = "0.1.0rc3"
 
 DEFAULT_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB high-tier API default (RAM-aware policy overrides on low/moderate hosts)
 

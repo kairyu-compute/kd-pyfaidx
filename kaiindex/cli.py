@@ -601,6 +601,11 @@ def main(ext_args=None):
     norm_argv = _normalize_argv(raw_argv)
     args = parser.parse_args(norm_argv)
 
+    try:
+        memory_profile(args.memory_budget, for_cli=True)
+    except ValueError as exc:
+        parser.error(f"invalid --memory-budget value: {exc}")
+
     if args.auto_strand:
         if args.complement:
             sys.stderr.write(
