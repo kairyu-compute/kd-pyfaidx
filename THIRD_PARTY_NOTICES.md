@@ -38,4 +38,4 @@ All 27 external Cargo dependencies linked or used at build time for `crates/kaii
 - `target-lexicon` (`0.13.6`): Apache-2.0 WITH LLVM-exception
 - `unicode-ident` (`1.0.27`): (MIT OR Apache-2.0) AND Unicode-3.0
 
-Additional modifications developed by Kairyu Compute contributors (`0.1.0rc2`) remain in a private release candidate repository pending institutional release clearance.
+Additional modifications developed by Kairyu Compute contributors (`0.1.0rc3`) are licensed under the BSD-3-Clause License (see `LICENSE`).
